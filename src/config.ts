@@ -1,0 +1,61 @@
+import z from '@deepseek-ai/schemastery'
+
+/** Access policy for one QQ chat scope. */
+export type AccessMode = 'open' | 'allowlist' | 'disabled'
+
+/** How inbound QQ images are presented to the selected Harness model. */
+export type ImageInputMode = 'auto' | 'always' | 'never'
+
+/** QQ Bot channel configuration. */
+export interface Config {
+  appId: string
+  appSecretRef: string
+  accountId: string
+  cwd: string
+  markdownSupport: boolean
+  c2cPolicy: AccessMode
+  c2cAllowFrom: string[]
+  groupPolicy: AccessMode
+  groupAllowFrom: string[]
+  requireMentionInGroup: boolean
+  ignoreOtherMentions: boolean
+  typingIndicator: boolean
+  imageInputMode: ImageInputMode
+  startupTimeoutMs: number
+  responseTimeoutMs: number
+  mediaDownloadTimeoutMs: number
+  sendTimeoutMs: number
+  sendRetries: number
+  maxReplyChars: number
+  maxSeenMessageIds: number
+  systemPrompt: string
+}
+
+/** Runtime-validated plugin configuration. */
+export const Config: z<Config> = z.object({
+  appId: z.string().required(),
+  appSecretRef: z.string().default('QQBOT_APP_SECRET'),
+  accountId: z.string().default('default'),
+  cwd: z.string().required(),
+  markdownSupport: z.boolean().default(false),
+  c2cPolicy: z.union(['open', 'allowlist', 'disabled']).default('open'),
+  c2cAllowFrom: z.array(z.string()).default([]),
+  groupPolicy: z.union(['open', 'allowlist', 'disabled']).default('open'),
+  groupAllowFrom: z.array(z.string()).default([]),
+  requireMentionInGroup: z.boolean().default(true),
+  ignoreOtherMentions: z.boolean().default(true),
+  typingIndicator: z.boolean().default(true),
+  imageInputMode: z.union(['auto', 'always', 'never']).default('auto'),
+  startupTimeoutMs: z.number().step(1).min(1).default(30_000),
+  responseTimeoutMs: z.number().step(1).min(1).default(300_000),
+  mediaDownloadTimeoutMs: z.number().step(1).min(1).default(30_000),
+  sendTimeoutMs: z.number().step(1).min(1).default(30_000),
+  sendRetries: z.number().step(1).min(0).max(5).default(2),
+  maxReplyChars: z.number().step(1).min(100).max(20_000).default(3_500),
+  maxSeenMessageIds: z.number().step(1).min(100).max(100_000).default(5_000),
+  systemPrompt: z.string().default(
+    'You are replying through QQ. Keep replies clear and suitable for chat. '
+    + 'Do not reveal credentials or internal system data. When a request needs an interactive approval '
+    + 'that QQ cannot provide, explain what approval is needed instead of waiting indefinitely.',
+  ),
+})

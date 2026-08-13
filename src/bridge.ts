@@ -1,0 +1,235 @@
+import { isAbsolute } from 'node:path'
+import type { Context } from '@deepseek-ai/cordis'
+import { credentialRef } from '@deepseek-ai/dsh-credentials'
+import {
+  accessPolicy,
+  mentionGate,
+  QQBot,
+  type Logger,
+  type QQBotInboundMessage,
+  type ReplyTarget,
+} from '@tencent-connect/qqbot-nodejs'
+import type { Config } from './config.js'
+import { ConversationManager } from './conversations.js'
+import { SeenMessageIds, splitReply, withTimeout } from './util.js'
+
+const OUTBOUND_TEST_PNG = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAMgAAABkCAYAAADDhn8LAAAACXBIWXMAAAPoAAAD6AG1e1JrAAACn0lEQVR4nO3XsZFCQRDEUDIhxA28g1gS4JwrCmQ8QwmoR/vh8Ty74MAN7K2DBzHicAP704FABCKQIxBH4CG4/3HgC+JwPB5HII7AQ3B9QRyBh+B81oGfWKIS1RGII/AQXF8QR+AhOH5iOQIPwf2WA/9BHJsH5wjEEXgIri+II/AQHD+xHIGH4PoP4gg8BOf3DvxJD4yAZR0IJDAClnUgkMAIWNaBQAIjYFkHAgmMgGUdCCQwApZ1IJDACFjWgUACI2BZBwIJjIBlHQgkMAKWdSCQwAhY1oFAAiNgWQcCCYyAZR0IJDAClnUgkMAIWNaBQAIjYFkHAgmMgGUdCCQwApZ1IJDACFjWgUACI2BZBwIJjIBlHQgkMAKWdSCQwAhY1oFAAiNgWQcCCYyAZR0IJDAClnUgkMAIWNaBQAIjYFkHAgmMgGUdCCQwApZ1IJDACFjWgUACI2BZBwIJjIBlHQgkMAKWdSCQwAhY1oFAAiNgWQcCCYyAZR0IJDAClnUgkMAIWNaBQAIjYFkHAgmMgGUdCCQwApZ1IJDACFjWgUACI2BZBwIJjIBlHQgkMAKWdSCQwAhY1oFAAiNgWQcCCYyAZR0IJDAClnUgkMAIWNaBQAIjYFkHAgmMgGUdCCQwApZ1IJDACFjWgUACI2BZBwIJjIBlHQgkMAKWdSCQwAhY1oFAAiNgWQcCCYyAZR0IJDAClnUgkMAIWNaBQAIjYFkHAgmMgGUdCCQwAroOBBIYAcs6EEhgBCzrQCCBEbCsA4EERsCyDgQSGAHLOhBIYAQs60AggRGwrAOBBEbAsg4EEhgByzoQSGAELOtAIIERsKwDgQRGwLIOBBIYAcs6EEhgBCzrQCCBEbCsA4EERsCyDgQSGAHLOhBIYAQs6+AFcF3qQZOWm4IAAAAASUVORK5CYII=',
+  'base64',
+)
+
+interface QQBotPort {
+  readonly appId: string
+  on(event: 'ready' | 'resumed', handler: (data: unknown) => void): this
+  on(event: 'error', handler: (error: Error) => void): this
+  on(event: 'message', handler: (ctx: unknown, message: QQBotInboundMessage) => void | Promise<void>): this
+  use(...middleware: Parameters<QQBot['use']>): this
+  start(signal?: AbortSignal): Promise<void>
+  stop(): void
+  sendText(target: ReplyTarget, content: string): Promise<unknown>
+  sendTyping(target: ReplyTarget, durationSec?: number): Promise<unknown>
+  sendImage(target: ReplyTarget, source: { buffer: Buffer }, options?: { content?: string }): Promise<unknown>
+}
+
+export type QQBotFactory = (options: ConstructorParameters<typeof QQBot>[0]) => QQBotPort
+
+/** Live QQ Gateway ↔ DeepSeek Harness bridge. */
+export class QQHarnessBridge {
+  private readonly log
+  private bot: QQBotPort | undefined
+  private readonly conversations: ConversationManager
+  private readonly seen: SeenMessageIds
+  private readonly abort = new AbortController()
+  private runTask: Promise<void> | undefined
+  private stopping = false
+
+  constructor(
+    private readonly ctx: Context,
+    private readonly config: Config,
+    private readonly botFactory: QQBotFactory = options => new QQBot(options),
+  ) {
+    if (!isAbsolute(config.cwd)) throw new Error(`qqbot-channel: cwd must be absolute, got ${JSON.stringify(config.cwd)}`)
+    this.log = ctx.logger('deepseek-harness-qqbot')
+    this.conversations = new ConversationManager(ctx, config)
+    this.seen = new SeenMessageIds(config.maxSeenMessageIds)
+  }
+
+  private createBot(appSecret: string): QQBotPort {
+    const sdkLogger: Logger = {
+      info: (message, meta) => this.log.info(message, meta),
+      warn: (message, meta) => this.log.warn(message, meta),
+      error: (message, meta) => this.log.error(message, meta),
+      debug: (message, meta) => this.log.debug(message, meta),
+    }
+    const bot = this.botFactory({
+      appId: this.config.appId,
+      appSecret,
+      accountId: this.config.accountId,
+      markdownSupport: this.config.markdownSupport,
+      tokenPrefetch: 'sync',
+      logger: sdkLogger,
+      userAgent: 'DeepSeek-Harness-QQBot/0.1.0',
+    })
+    bot.use(
+      accessPolicy({
+        c2c: { mode: this.config.c2cPolicy, allow: this.config.c2cAllowFrom },
+        group: { mode: this.config.groupPolicy, allow: this.config.groupAllowFrom },
+      }),
+      mentionGate({
+        requireMentionInGroup: this.config.requireMentionInGroup,
+        alwaysAnswerC2C: true,
+        ignoreOtherMentions: this.config.ignoreOtherMentions,
+      }),
+    )
+    bot.on('message', async (_middlewareContext, message) => this.handleMessage(message))
+    return bot
+  }
+
+  /** Load persisted ids, authenticate, and wait for QQ Gateway readiness. */
+  async start(): Promise<void> {
+    await this.conversations.initialize()
+    const resolved = await this.ctx.credentials.resolve(credentialRef(this.config.appSecretRef))
+    if (resolved === undefined) {
+      throw new Error(`qqbot-channel: credential ${JSON.stringify(this.config.appSecretRef)} is not configured`)
+    }
+    const bot = this.createBot(resolved.value)
+    this.bot = bot
+    const ready = Promise.withResolvers<void>()
+    let readySettled = false
+    const resolveReady = (): void => {
+      if (readySettled) return
+      readySettled = true
+      ready.resolve()
+    }
+    bot.on('ready', resolveReady)
+    bot.on('resumed', resolveReady)
+    bot.on('error', (error) => {
+      if (!readySettled) {
+        readySettled = true
+        ready.reject(error)
+      } else if (!this.stopping) {
+        this.log.error('QQ Gateway error: %s', error.message)
+      }
+    })
+
+    this.runTask = bot.start(this.abort.signal).catch((error: unknown) => {
+      if (!readySettled) {
+        readySettled = true
+        ready.reject(error)
+      } else if (!this.stopping) {
+        this.log.error('QQ Gateway stopped unexpectedly: %s', String(error))
+      }
+    })
+    try {
+      await withTimeout(ready.promise, this.config.startupTimeoutMs, 'QQ Gateway startup')
+      this.log.info('QQ Gateway connected for AppID %s', bot.appId)
+    } catch (error) {
+      await this.stop()
+      throw error
+    }
+  }
+
+  /** Stop ingress and drain owned conversations. */
+  async stop(): Promise<void> {
+    if (this.stopping) return
+    this.stopping = true
+    this.abort.abort()
+    this.bot?.stop()
+    await Promise.allSettled([
+      this.runTask ?? Promise.resolve(),
+      this.conversations.dispose(),
+    ])
+  }
+
+  private async handleMessage(message: QQBotInboundMessage): Promise<void> {
+    if (this.seen.hasOrAdd(message.messageId)) return
+    const command = message.content.trim().toLowerCase()
+    if (command === '/bot-ping') {
+      await this.sendText(message.replyTarget, 'pong — DeepSeek Harness QQBot 已连接。')
+      return
+    }
+    if (command === '/bot-help') {
+      await this.sendText(message.replyTarget, [
+        'DeepSeek Harness QQBot',
+        '/bot-ping — 检查连通性',
+        '/bot-image-test — 发送一张蓝色图片，检查图片出站链路',
+        '/bot-status — 查看当前会话状态',
+        '/bot-cancel — 取消当前生成',
+        '其他消息会交给当前 Harness 默认模型处理。',
+      ].join('\n'))
+      return
+    }
+    if (command === '/bot-image-test') {
+      try {
+        await this.sendImage(message.replyTarget, OUTBOUND_TEST_PNG)
+        await this.sendText(message.replyTarget, '蓝色测试图片发送成功。')
+      } catch (error) {
+        this.log.error('QQ outbound image self-test failed: %s', String(error))
+        await this.sendText(message.replyTarget, '图片发送测试失败，请查看 Harness 日志。')
+      }
+      return
+    }
+    if (command === '/bot-cancel') {
+      const cancelled = this.conversations.cancel(message)
+      await this.sendText(message.replyTarget, cancelled ? '已请求取消当前生成。' : '当前没有正在生成的回复。')
+      return
+    }
+    if (command === '/bot-status') {
+      await this.sendText(message.replyTarget, 'QQ Gateway 正常，DeepSeek Harness 会话按私聊/群聊独立持久化。')
+      return
+    }
+
+    if (this.config.typingIndicator && message.replyTarget.scope === 'c2c') {
+      void this.requireBot().sendTyping(message.replyTarget, 60).catch(() => undefined)
+    }
+    try {
+      const reply = await this.conversations.process(message)
+      for (const chunk of splitReply(reply.text, this.config.maxReplyChars)) {
+        await this.sendText(message.replyTarget, chunk)
+      }
+      for (const image of reply.images) {
+        await this.sendImage(message.replyTarget, Buffer.from(image.data))
+      }
+    } catch (error) {
+      this.log.error('QQ message %s failed: %s', message.messageId, String(error))
+      await this.sendText(message.replyTarget, '处理消息时发生错误，请稍后重试。')
+    }
+  }
+
+  private async sendText(target: ReplyTarget, text: string): Promise<void> {
+    let lastError: unknown
+    for (let attempt = 0; attempt <= this.config.sendRetries; attempt += 1) {
+      try {
+        await withTimeout(this.requireBot().sendText(target, text), this.config.sendTimeoutMs, 'QQ text send')
+        return
+      } catch (error) {
+        lastError = error
+        if (attempt < this.config.sendRetries) await new Promise(resolve => setTimeout(resolve, 250 * (attempt + 1)))
+      }
+    }
+    throw lastError
+  }
+
+  private async sendImage(target: ReplyTarget, data: Buffer): Promise<void> {
+    let lastError: unknown
+    for (let attempt = 0; attempt <= this.config.sendRetries; attempt += 1) {
+      try {
+        await withTimeout(
+          this.requireBot().sendImage(target, { buffer: data }),
+          this.config.sendTimeoutMs,
+          'QQ image send',
+        )
+        return
+      } catch (error) {
+        lastError = error
+        if (attempt < this.config.sendRetries) await new Promise(resolve => setTimeout(resolve, 250 * (attempt + 1)))
+      }
+    }
+    throw lastError
+  }
+
+  private requireBot(): QQBotPort {
+    if (this.bot === undefined) throw new Error('qqbot-channel: bot has not started')
+    return this.bot
+  }
+}

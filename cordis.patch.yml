@@ -1,0 +1,7 @@
+- insert:
+    - id: qqbot-channel
+      name: deepseek-harness-qqbot
+      config:
+        appId: !!js process.env.QQBOT_APP_ID
+        appSecretRef: QQBOT_APP_SECRET
+        cwd: !!js process.env.DSH_QQBOT_CWD ?? process.cwd()

@@ -1,0 +1,516 @@
+// src/bridge.ts
+import { isAbsolute } from "path";
+import { credentialRef } from "@deepseek-ai/dsh-credentials";
+import {
+  accessPolicy,
+  mentionGate,
+  QQBot
+} from "@tencent-connect/qqbot-nodejs";
+
+// src/conversations.ts
+import { createUserMessage } from "@deepseek-ai/dsh-llm";
+import { SessionId } from "@deepseek-ai/dsh-session";
+
+// src/inbound.ts
+var IMAGE_MEDIA_TYPES = /* @__PURE__ */ new Set([
+  "image/png",
+  "image/jpeg",
+  "image/webp",
+  "image/gif"
+]);
+async function inboundContent(ctx, config, message, includeImages = true) {
+  const speaker = message.senderName?.trim() || `QQ user ${message.senderId.slice(0, 8)}`;
+  const scope = message.kind === "group" ? "QQ group" : "QQ private chat";
+  const textParts = [`[${scope} message from ${speaker}]`];
+  const content = message.content.trim();
+  if (content.length > 0) textParts.push(content);
+  const imageBlocks = [];
+  const imageAttachments = (message.attachments ?? []).filter(
+    (attachment) => IMAGE_MEDIA_TYPES.has(normalizeMediaType(attachment.content_type))
+  ).slice(0, ctx.attachments.imageLimits.maxImagesPerMessage);
+  for (const attachment of message.attachments ?? []) {
+    const mediaType = normalizeMediaType(attachment.content_type);
+    if (IMAGE_MEDIA_TYPES.has(mediaType)) continue;
+    if (attachment.asr_refer_text?.trim()) {
+      textParts.push(`[Voice transcription: ${attachment.asr_refer_text.trim()}]`);
+    } else {
+      const label = attachment.filename?.trim() || mediaType || "attachment";
+      textParts.push(`[QQ attachment: ${label}; URL: ${attachment.url}]`);
+    }
+  }
+  let totalImageBytes = 0;
+  for (const attachment of imageAttachments) {
+    const mediaType = normalizeMediaType(attachment.content_type);
+    const remaining = ctx.attachments.imageLimits.maxMessageImageBytes - totalImageBytes;
+    const maxBytes = Math.min(ctx.attachments.imageLimits.maxImageBytes, remaining);
+    if (maxBytes <= 0) break;
+    const data = await downloadBounded(attachment.url, maxBytes, config.mediaDownloadTimeoutMs);
+    const ref = await ctx.attachments.saveImage({
+      data,
+      mediaType,
+      ...attachment.filename === void 0 ? {} : { name: attachment.filename }
+    });
+    totalImageBytes += ref.bytes;
+    if (includeImages) {
+      imageBlocks.push({ type: "image", attachment: ref });
+    } else {
+      const label = attachment.filename?.trim() || ref.mediaType;
+      textParts.push([
+        `[QQ image received: ${label}.`,
+        `Stored as Harness attachment ${String(ref.attachmentId)}.`,
+        "The selected model is text-only and cannot inspect its pixels.",
+        `Temporary source URL: ${attachment.url}]`
+      ].join(" "));
+    }
+  }
+  return [{ type: "text", text: textParts.join("\n") }, ...imageBlocks];
+}
+function normalizeMediaType(value) {
+  return value.split(";", 1)[0].trim().toLowerCase();
+}
+async function downloadBounded(url, maxBytes, timeoutMs) {
+  const response = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
+  if (!response.ok) throw new Error(`QQ attachment download failed with HTTP ${response.status}`);
+  const declared = Number(response.headers.get("content-length"));
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    throw new Error(`QQ image exceeds the ${maxBytes}-byte attachment limit`);
+  }
+  if (response.body === null) return new Uint8Array();
+  const reader = response.body.getReader();
+  const chunks = [];
+  let total = 0;
+  for (; ; ) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      await reader.cancel();
+      throw new Error(`QQ image exceeds the ${maxBytes}-byte attachment limit`);
+    }
+    chunks.push(value);
+  }
+  const data = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    data.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return data;
+}
+
+// src/util.ts
+import { createHash } from "crypto";
+function sessionIdFor(accountId, message) {
+  const scope = message.kind === "group" ? "group" : "c2c";
+  const peer = scope === "group" ? message.groupOpenid : message.senderId;
+  if (peer === void 0 || peer.length === 0) throw new Error(`QQ ${scope} message has no peer identifier`);
+  const digest = createHash("sha256").update(`${accountId}\0${scope}\0${peer}`).digest("hex").slice(0, 32);
+  return `qqbot-v1-${scope}-${digest}`;
+}
+function splitReply(text, maxChars) {
+  const chars = Array.from(text.trim());
+  if (chars.length === 0) return [];
+  const chunks = [];
+  for (let offset = 0; offset < chars.length; offset += maxChars) {
+    chunks.push(chars.slice(offset, offset + maxChars).join(""));
+  }
+  return chunks;
+}
+async function withTimeout(task, timeoutMs, label) {
+  let timer;
+  try {
+    return await Promise.race([
+      task,
+      new Promise((_resolve, reject) => {
+        timer = setTimeout(() => reject(new Error(`${label} timed out after ${timeoutMs}ms`)), timeoutMs);
+      })
+    ]);
+  } finally {
+    if (timer !== void 0) clearTimeout(timer);
+  }
+}
+var SeenMessageIds = class {
+  constructor(limit) {
+    this.limit = limit;
+  }
+  limit;
+  ids = /* @__PURE__ */ new Set();
+  /** Return true for a duplicate; record a new id otherwise. */
+  hasOrAdd(id) {
+    if (this.ids.has(id)) return true;
+    this.ids.add(id);
+    while (this.ids.size > this.limit) {
+      const oldest = this.ids.values().next().value;
+      if (oldest === void 0) break;
+      this.ids.delete(oldest);
+    }
+    return false;
+  }
+};
+
+// src/conversations.ts
+var ConversationManager = class {
+  constructor(ctx, config) {
+    this.ctx = ctx;
+    this.config = config;
+  }
+  ctx;
+  config;
+  handles = /* @__PURE__ */ new Map();
+  creations = /* @__PURE__ */ new Map();
+  queues = /* @__PURE__ */ new Map();
+  persistedIds = /* @__PURE__ */ new Set();
+  /** Snapshot persisted identities once before accepting traffic. */
+  async initialize() {
+    const headers = await this.ctx.sessionPersistence.list();
+    this.persistedIds = new Set(headers.map((header) => String(header.id)));
+  }
+  /** Process one inbound message after all earlier messages in the same QQ conversation. */
+  process(message) {
+    const id = sessionIdFor(this.config.accountId, message);
+    const previous = this.queues.get(id) ?? Promise.resolve();
+    const current = previous.catch(() => void 0).then(() => this.processNow(id, message));
+    const tracked = current.finally(() => {
+      if (this.queues.get(id) === tracked) this.queues.delete(id);
+    });
+    this.queues.set(id, tracked);
+    return current;
+  }
+  /** Cancel active work for one QQ conversation. */
+  cancel(message) {
+    const id = sessionIdFor(this.config.accountId, message);
+    const agent = this.handles.get(id)?.agent ?? this.ctx.agents.get(SessionId(id));
+    if (agent === void 0 || agent.status === "idle") return false;
+    agent.cancel({ kind: "user" });
+    return true;
+  }
+  /** Dispose every bridge-owned Agent after queued message work settles. */
+  async dispose() {
+    await Promise.allSettled(this.queues.values());
+    await Promise.allSettled([...this.handles.values()].map((handle) => handle.dispose()));
+    this.handles.clear();
+  }
+  async processNow(id, message) {
+    const handle = await this.getOrCreate(id);
+    const agent = handle.agent;
+    const start = agent.session.events.length;
+    const content = await inboundContent(this.ctx, this.config, message, await this.includeImages(agent));
+    agent.followup(createUserMessage({ content, source: { kind: "user" } }));
+    await withTimeout(agent.whenIdle(), this.config.responseTimeoutMs, "DeepSeek Harness response");
+    return await this.collectReply(agent, agent.session.events.slice(start));
+  }
+  async includeImages(agent) {
+    if (this.config.imageInputMode === "always") return true;
+    if (this.config.imageInputMode === "never") return false;
+    const { provider, model } = agent.options;
+    if (provider === void 0 || model === void 0) return false;
+    const info = await this.ctx.llm.resolveModelInfo(provider, model);
+    return info.inputModalities?.includes("image") ?? false;
+  }
+  async getOrCreate(id) {
+    const existing = this.handles.get(id);
+    if (existing !== void 0) return existing;
+    const pending = this.creations.get(id);
+    if (pending !== void 0) return pending;
+    const creation = this.createOrResume(id).finally(() => this.creations.delete(id));
+    this.creations.set(id, creation);
+    const handle = await creation;
+    this.handles.set(id, handle);
+    return handle;
+  }
+  async createOrResume(id) {
+    const sessionId = SessionId(id);
+    const current = this.ctx.agentDefaultModel.currentSelection();
+    const agentOptions = { provider: current.provider, model: current.model };
+    if (this.persistedIds.has(id)) {
+      return this.ctx.agents.resume({ resumeSessionId: sessionId, agentOptions });
+    }
+    const handle = await this.ctx.agents.create({
+      sessionId,
+      meta: { cwd: this.config.cwd },
+      agentOptions
+    });
+    this.persistedIds.add(id);
+    handle.agent.inject(createUserMessage({
+      content: [{ type: "text", text: this.config.systemPrompt }],
+      source: { kind: "plugin", plugin: "deepseek-harness-qqbot", form: "instructions" }
+    }));
+    return handle;
+  }
+  async collectReply(agent, events) {
+    const texts = [];
+    const images = [];
+    for (const event of events) {
+      if (event.type !== "assistant/message") continue;
+      for (const block of event.data.message.content) {
+        if (block.type === "text" && block.text.trim()) texts.push(block.text.trim());
+        if (block.type === "image") {
+          const stored = await this.ctx.attachments.readImage(block.attachment);
+          images.push({
+            data: stored.data,
+            mediaType: stored.ref.mediaType,
+            ...stored.ref.name === void 0 ? {} : { name: stored.ref.name }
+          });
+        }
+      }
+    }
+    const finalTurn = [...events].reverse().find((event) => event.type === "turn/end");
+    if (texts.length === 0 && finalTurn?.type === "turn/end" && finalTurn.data.reason.kind === "error") {
+      const code = finalTurn.data.reason.error.code;
+      return { text: `\u5904\u7406\u5931\u8D25\uFF08${code}\uFF09\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5\u3002`, images };
+    }
+    if (texts.length === 0 && images.length === 0) {
+      return { text: "\u5904\u7406\u5B8C\u6210\uFF0C\u4F46\u6CA1\u6709\u751F\u6210\u53EF\u53D1\u9001\u7684\u5185\u5BB9\u3002", images };
+    }
+    return { text: texts.join("\n\n"), images };
+  }
+};
+
+// src/bridge.ts
+var OUTBOUND_TEST_PNG = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAMgAAABkCAYAAADDhn8LAAAACXBIWXMAAAPoAAAD6AG1e1JrAAACn0lEQVR4nO3XsZFCQRDEUDIhxA28g1gS4JwrCmQ8QwmoR/vh8Ty74MAN7K2DBzHicAP704FABCKQIxBH4CG4/3HgC+JwPB5HII7AQ3B9QRyBh+B81oGfWKIS1RGII/AQXF8QR+AhOH5iOQIPwf2WA/9BHJsH5wjEEXgIri+II/AQHD+xHIGH4PoP4gg8BOf3DvxJD4yAZR0IJDAClnUgkMAIWNaBQAIjYFkHAgmMgGUdCCQwApZ1IJDACFjWgUACI2BZBwIJjIBlHQgkMAKWdSCQwAhY1oFAAiNgWQcCCYyAZR0IJDAClnUgkMAIWNaBQAIjYFkHAgmMgGUdCCQwApZ1IJDACFjWgUACI2BZBwIJjIBlHQgkMAKWdSCQwAhY1oFAAiNgWQcCCYyAZR0IJDAClnUgkMAIWNaBQAIjYFkHAgmMgGUdCCQwApZ1IJDACFjWgUACI2BZBwIJjIBlHQgkMAKWdSCQwAhY1oFAAiNgWQcCCYyAZR0IJDAClnUgkMAIWNaBQAIjYFkHAgmMgGUdCCQwApZ1IJDACFjWgUACI2BZBwIJjIBlHQgkMAKWdSCQwAhY1oFAAiNgWQcCCYyAZR0IJDAClnUgkMAIWNaBQAIjYFkHAgmMgGUdCCQwApZ1IJDACFjWgUACI2BZBwIJjIBlHQgkMAKWdSCQwAhY1oFAAiNgWQcCCYyAZR0IJDAClnUgkMAIWNaBQAIjYFkHAgmMgGUdCCQwAroOBBIYAcs6EEhgBCzrQCCBEbCsA4EERsCyDgQSGAHLOhBIYAQs60AggRGwrAOBBEbAsg4EEhgByzoQSGAELOtAIIERsKwDgQRGwLIOBBIYAcs6EEhgBCzrQCCBEbCsA4EERsCyDgQSGAHLOhBIYAQs6+AFcF3qQZOWm4IAAAAASUVORK5CYII=",
+  "base64"
+);
+var QQHarnessBridge = class {
+  constructor(ctx, config, botFactory = (options) => new QQBot(options)) {
+    this.ctx = ctx;
+    this.config = config;
+    this.botFactory = botFactory;
+    if (!isAbsolute(config.cwd)) throw new Error(`qqbot-channel: cwd must be absolute, got ${JSON.stringify(config.cwd)}`);
+    this.log = ctx.logger("deepseek-harness-qqbot");
+    this.conversations = new ConversationManager(ctx, config);
+    this.seen = new SeenMessageIds(config.maxSeenMessageIds);
+  }
+  ctx;
+  config;
+  botFactory;
+  log;
+  bot;
+  conversations;
+  seen;
+  abort = new AbortController();
+  runTask;
+  stopping = false;
+  createBot(appSecret) {
+    const sdkLogger = {
+      info: (message, meta) => this.log.info(message, meta),
+      warn: (message, meta) => this.log.warn(message, meta),
+      error: (message, meta) => this.log.error(message, meta),
+      debug: (message, meta) => this.log.debug(message, meta)
+    };
+    const bot = this.botFactory({
+      appId: this.config.appId,
+      appSecret,
+      accountId: this.config.accountId,
+      markdownSupport: this.config.markdownSupport,
+      tokenPrefetch: "sync",
+      logger: sdkLogger,
+      userAgent: "DeepSeek-Harness-QQBot/0.1.0"
+    });
+    bot.use(
+      accessPolicy({
+        c2c: { mode: this.config.c2cPolicy, allow: this.config.c2cAllowFrom },
+        group: { mode: this.config.groupPolicy, allow: this.config.groupAllowFrom }
+      }),
+      mentionGate({
+        requireMentionInGroup: this.config.requireMentionInGroup,
+        alwaysAnswerC2C: true,
+        ignoreOtherMentions: this.config.ignoreOtherMentions
+      })
+    );
+    bot.on("message", async (_middlewareContext, message) => this.handleMessage(message));
+    return bot;
+  }
+  /** Load persisted ids, authenticate, and wait for QQ Gateway readiness. */
+  async start() {
+    await this.conversations.initialize();
+    const resolved = await this.ctx.credentials.resolve(credentialRef(this.config.appSecretRef));
+    if (resolved === void 0) {
+      throw new Error(`qqbot-channel: credential ${JSON.stringify(this.config.appSecretRef)} is not configured`);
+    }
+    const bot = this.createBot(resolved.value);
+    this.bot = bot;
+    const ready = Promise.withResolvers();
+    let readySettled = false;
+    const resolveReady = () => {
+      if (readySettled) return;
+      readySettled = true;
+      ready.resolve();
+    };
+    bot.on("ready", resolveReady);
+    bot.on("resumed", resolveReady);
+    bot.on("error", (error) => {
+      if (!readySettled) {
+        readySettled = true;
+        ready.reject(error);
+      } else if (!this.stopping) {
+        this.log.error("QQ Gateway error: %s", error.message);
+      }
+    });
+    this.runTask = bot.start(this.abort.signal).catch((error) => {
+      if (!readySettled) {
+        readySettled = true;
+        ready.reject(error);
+      } else if (!this.stopping) {
+        this.log.error("QQ Gateway stopped unexpectedly: %s", String(error));
+      }
+    });
+    try {
+      await withTimeout(ready.promise, this.config.startupTimeoutMs, "QQ Gateway startup");
+      this.log.info("QQ Gateway connected for AppID %s", bot.appId);
+    } catch (error) {
+      await this.stop();
+      throw error;
+    }
+  }
+  /** Stop ingress and drain owned conversations. */
+  async stop() {
+    if (this.stopping) return;
+    this.stopping = true;
+    this.abort.abort();
+    this.bot?.stop();
+    await Promise.allSettled([
+      this.runTask ?? Promise.resolve(),
+      this.conversations.dispose()
+    ]);
+  }
+  async handleMessage(message) {
+    if (this.seen.hasOrAdd(message.messageId)) return;
+    const command = message.content.trim().toLowerCase();
+    if (command === "/bot-ping") {
+      await this.sendText(message.replyTarget, "pong \u2014 DeepSeek Harness QQBot \u5DF2\u8FDE\u63A5\u3002");
+      return;
+    }
+    if (command === "/bot-help") {
+      await this.sendText(message.replyTarget, [
+        "DeepSeek Harness QQBot",
+        "/bot-ping \u2014 \u68C0\u67E5\u8FDE\u901A\u6027",
+        "/bot-image-test \u2014 \u53D1\u9001\u4E00\u5F20\u84DD\u8272\u56FE\u7247\uFF0C\u68C0\u67E5\u56FE\u7247\u51FA\u7AD9\u94FE\u8DEF",
+        "/bot-status \u2014 \u67E5\u770B\u5F53\u524D\u4F1A\u8BDD\u72B6\u6001",
+        "/bot-cancel \u2014 \u53D6\u6D88\u5F53\u524D\u751F\u6210",
+        "\u5176\u4ED6\u6D88\u606F\u4F1A\u4EA4\u7ED9\u5F53\u524D Harness \u9ED8\u8BA4\u6A21\u578B\u5904\u7406\u3002"
+      ].join("\n"));
+      return;
+    }
+    if (command === "/bot-image-test") {
+      try {
+        await this.sendImage(message.replyTarget, OUTBOUND_TEST_PNG);
+        await this.sendText(message.replyTarget, "\u84DD\u8272\u6D4B\u8BD5\u56FE\u7247\u53D1\u9001\u6210\u529F\u3002");
+      } catch (error) {
+        this.log.error("QQ outbound image self-test failed: %s", String(error));
+        await this.sendText(message.replyTarget, "\u56FE\u7247\u53D1\u9001\u6D4B\u8BD5\u5931\u8D25\uFF0C\u8BF7\u67E5\u770B Harness \u65E5\u5FD7\u3002");
+      }
+      return;
+    }
+    if (command === "/bot-cancel") {
+      const cancelled = this.conversations.cancel(message);
+      await this.sendText(message.replyTarget, cancelled ? "\u5DF2\u8BF7\u6C42\u53D6\u6D88\u5F53\u524D\u751F\u6210\u3002" : "\u5F53\u524D\u6CA1\u6709\u6B63\u5728\u751F\u6210\u7684\u56DE\u590D\u3002");
+      return;
+    }
+    if (command === "/bot-status") {
+      await this.sendText(message.replyTarget, "QQ Gateway \u6B63\u5E38\uFF0CDeepSeek Harness \u4F1A\u8BDD\u6309\u79C1\u804A/\u7FA4\u804A\u72EC\u7ACB\u6301\u4E45\u5316\u3002");
+      return;
+    }
+    if (this.config.typingIndicator && message.replyTarget.scope === "c2c") {
+      void this.requireBot().sendTyping(message.replyTarget, 60).catch(() => void 0);
+    }
+    try {
+      const reply = await this.conversations.process(message);
+      for (const chunk of splitReply(reply.text, this.config.maxReplyChars)) {
+        await this.sendText(message.replyTarget, chunk);
+      }
+      for (const image of reply.images) {
+        await this.sendImage(message.replyTarget, Buffer.from(image.data));
+      }
+    } catch (error) {
+      this.log.error("QQ message %s failed: %s", message.messageId, String(error));
+      await this.sendText(message.replyTarget, "\u5904\u7406\u6D88\u606F\u65F6\u53D1\u751F\u9519\u8BEF\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5\u3002");
+    }
+  }
+  async sendText(target, text) {
+    let lastError;
+    for (let attempt = 0; attempt <= this.config.sendRetries; attempt += 1) {
+      try {
+        await withTimeout(this.requireBot().sendText(target, text), this.config.sendTimeoutMs, "QQ text send");
+        return;
+      } catch (error) {
+        lastError = error;
+        if (attempt < this.config.sendRetries) await new Promise((resolve) => setTimeout(resolve, 250 * (attempt + 1)));
+      }
+    }
+    throw lastError;
+  }
+  async sendImage(target, data) {
+    let lastError;
+    for (let attempt = 0; attempt <= this.config.sendRetries; attempt += 1) {
+      try {
+        await withTimeout(
+          this.requireBot().sendImage(target, { buffer: data }),
+          this.config.sendTimeoutMs,
+          "QQ image send"
+        );
+        return;
+      } catch (error) {
+        lastError = error;
+        if (attempt < this.config.sendRetries) await new Promise((resolve) => setTimeout(resolve, 250 * (attempt + 1)));
+      }
+    }
+    throw lastError;
+  }
+  requireBot() {
+    if (this.bot === void 0) throw new Error("qqbot-channel: bot has not started");
+    return this.bot;
+  }
+};
+
+// src/config.ts
+import z from "@deepseek-ai/schemastery";
+var Config = z.object({
+  appId: z.string().required(),
+  appSecretRef: z.string().default("QQBOT_APP_SECRET"),
+  accountId: z.string().default("default"),
+  cwd: z.string().required(),
+  markdownSupport: z.boolean().default(false),
+  c2cPolicy: z.union(["open", "allowlist", "disabled"]).default("open"),
+  c2cAllowFrom: z.array(z.string()).default([]),
+  groupPolicy: z.union(["open", "allowlist", "disabled"]).default("open"),
+  groupAllowFrom: z.array(z.string()).default([]),
+  requireMentionInGroup: z.boolean().default(true),
+  ignoreOtherMentions: z.boolean().default(true),
+  typingIndicator: z.boolean().default(true),
+  imageInputMode: z.union(["auto", "always", "never"]).default("auto"),
+  startupTimeoutMs: z.number().step(1).min(1).default(3e4),
+  responseTimeoutMs: z.number().step(1).min(1).default(3e5),
+  mediaDownloadTimeoutMs: z.number().step(1).min(1).default(3e4),
+  sendTimeoutMs: z.number().step(1).min(1).default(3e4),
+  sendRetries: z.number().step(1).min(0).max(5).default(2),
+  maxReplyChars: z.number().step(1).min(100).max(2e4).default(3500),
+  maxSeenMessageIds: z.number().step(1).min(100).max(1e5).default(5e3),
+  systemPrompt: z.string().default(
+    "You are replying through QQ. Keep replies clear and suitable for chat. Do not reveal credentials or internal system data. When a request needs an interactive approval that QQ cannot provide, explain what approval is needed instead of waiting indefinitely."
+  )
+});
+
+// src/index.ts
+var name = "deepseek-harness-qqbot";
+var inject = ["agentDefaultModel", "agents", "attachments", "credentials", "llm", "sessionPersistence"];
+async function apply(ctx, config) {
+  const bridge = new QQHarnessBridge(ctx, config);
+  await ctx.effect(async function* () {
+    yield async () => bridge.stop();
+    await bridge.start();
+  }, "deepseek-harness-qqbot.gateway");
+}
+var index_default = { name, inject, Config, apply };
+export {
+  Config,
+  QQHarnessBridge,
+  SeenMessageIds,
+  apply,
+  index_default as default,
+  inject,
+  name,
+  sessionIdFor,
+  splitReply
+};
+//# sourceMappingURL=index.js.map

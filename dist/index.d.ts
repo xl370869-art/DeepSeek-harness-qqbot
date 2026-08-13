@@ -1,0 +1,103 @@
+import * as z from '@deepseek-ai/schemastery';
+import z__default from '@deepseek-ai/schemastery';
+import { Context } from '@deepseek-ai/cordis';
+import { QQBot, QQBotInboundMessage, ReplyTarget } from '@tencent-connect/qqbot-nodejs';
+
+/** Access policy for one QQ chat scope. */
+type AccessMode = 'open' | 'allowlist' | 'disabled';
+/** How inbound QQ images are presented to the selected Harness model. */
+type ImageInputMode = 'auto' | 'always' | 'never';
+/** QQ Bot channel configuration. */
+interface Config {
+    appId: string;
+    appSecretRef: string;
+    accountId: string;
+    cwd: string;
+    markdownSupport: boolean;
+    c2cPolicy: AccessMode;
+    c2cAllowFrom: string[];
+    groupPolicy: AccessMode;
+    groupAllowFrom: string[];
+    requireMentionInGroup: boolean;
+    ignoreOtherMentions: boolean;
+    typingIndicator: boolean;
+    imageInputMode: ImageInputMode;
+    startupTimeoutMs: number;
+    responseTimeoutMs: number;
+    mediaDownloadTimeoutMs: number;
+    sendTimeoutMs: number;
+    sendRetries: number;
+    maxReplyChars: number;
+    maxSeenMessageIds: number;
+    systemPrompt: string;
+}
+/** Runtime-validated plugin configuration. */
+declare const Config: z__default<Config>;
+
+interface QQBotPort {
+    readonly appId: string;
+    on(event: 'ready' | 'resumed', handler: (data: unknown) => void): this;
+    on(event: 'error', handler: (error: Error) => void): this;
+    on(event: 'message', handler: (ctx: unknown, message: QQBotInboundMessage) => void | Promise<void>): this;
+    use(...middleware: Parameters<QQBot['use']>): this;
+    start(signal?: AbortSignal): Promise<void>;
+    stop(): void;
+    sendText(target: ReplyTarget, content: string): Promise<unknown>;
+    sendTyping(target: ReplyTarget, durationSec?: number): Promise<unknown>;
+    sendImage(target: ReplyTarget, source: {
+        buffer: Buffer;
+    }, options?: {
+        content?: string;
+    }): Promise<unknown>;
+}
+type QQBotFactory = (options: ConstructorParameters<typeof QQBot>[0]) => QQBotPort;
+/** Live QQ Gateway ↔ DeepSeek Harness bridge. */
+declare class QQHarnessBridge {
+    private readonly ctx;
+    private readonly config;
+    private readonly botFactory;
+    private readonly log;
+    private bot;
+    private readonly conversations;
+    private readonly seen;
+    private readonly abort;
+    private runTask;
+    private stopping;
+    constructor(ctx: Context, config: Config, botFactory?: QQBotFactory);
+    private createBot;
+    /** Load persisted ids, authenticate, and wait for QQ Gateway readiness. */
+    start(): Promise<void>;
+    /** Stop ingress and drain owned conversations. */
+    stop(): Promise<void>;
+    private handleMessage;
+    private sendText;
+    private sendImage;
+    private requireBot;
+}
+
+/** Deterministic, non-identifying DSH session id for one QQ conversation. */
+declare function sessionIdFor(accountId: string, message: Pick<QQBotInboundMessage, 'kind' | 'senderId' | 'groupOpenid'>): string;
+/** Split a reply without breaking Unicode code points. */
+declare function splitReply(text: string, maxChars: number): string[];
+/** Bounded insertion-ordered duplicate detector. */
+declare class SeenMessageIds {
+    private readonly limit;
+    private readonly ids;
+    constructor(limit: number);
+    /** Return true for a duplicate; record a new id otherwise. */
+    hasOrAdd(id: string): boolean;
+}
+
+declare const name = "deepseek-harness-qqbot";
+declare const inject: string[];
+
+/** Mount the QQ Gateway and tie its teardown to the Cordis plugin lifecycle. */
+declare function apply(ctx: Context, config: Config): Promise<void>;
+declare const _default: {
+    name: string;
+    inject: string[];
+    Config: z.default<Config>;
+    apply: typeof apply;
+};
+
+export { Config, Config as ConfigType, QQHarnessBridge, SeenMessageIds, apply, _default as default, inject, name, sessionIdFor, splitReply };
