@@ -1,14 +1,18 @@
 import { isAbsolute } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import { credentialRef } from '@deepseek-ai/dsh-credentials'
+import type { ApprovalOutcome, ApprovalRequest } from '@deepseek-ai/dsh-user-approval'
 import {
   accessPolicy,
   mentionGate,
   QQBot,
+  type InlineKeyboard,
+  type InteractionEvent,
   type Logger,
   type QQBotInboundMessage,
   type ReplyTarget,
 } from '@tencent-connect/qqbot-nodejs'
+import { QQApprovalManager, type QQApprovalTurn } from './approval.js'
 import type { Config } from './config.js'
 import { ConversationManager } from './conversations.js'
 import type { OutboundFile } from './outbound-file.js'
@@ -20,16 +24,21 @@ const OUTBOUND_TEST_PNG = Buffer.from(
 )
 
 const OUTBOUND_TEST_FILE = Buffer.from('DeepSeek Harness QQBot file upload test\n', 'utf8')
+const INTERACTION_SUCCESS = 0
+const INTERACTION_DUPLICATE = 3
+const INTERACTION_NO_PERMISSION = 4
 
 interface QQBotPort {
   readonly appId: string
   on(event: 'ready' | 'resumed', handler: (data: unknown) => void): this
   on(event: 'error', handler: (error: Error) => void): this
   on(event: 'message', handler: (ctx: unknown, message: QQBotInboundMessage) => void | Promise<void>): this
+  on(event: 'interaction', handler: (ctx: unknown, event: InteractionEvent) => void | Promise<void>): this
   use(...middleware: Parameters<QQBot['use']>): this
   start(signal?: AbortSignal): Promise<void>
   stop(): void
   sendText(target: ReplyTarget, content: string): Promise<unknown>
+  sendTextWithKeyboard(target: ReplyTarget, content: string, keyboard: InlineKeyboard): Promise<unknown>
   sendTyping(target: ReplyTarget, durationSec?: number): Promise<unknown>
   sendImage(target: ReplyTarget, source: { buffer: Buffer }, options?: { content?: string }): Promise<unknown>
   sendFile(
@@ -37,6 +46,7 @@ interface QQBotPort {
     source: { buffer?: Buffer; localPath?: string },
     options?: { content?: string; fileName?: string },
   ): Promise<unknown>
+  acknowledgeInteraction(interactionId: string, code?: number, data?: Record<string, unknown>): Promise<void>
 }
 
 export type QQBotFactory = (options: ConstructorParameters<typeof QQBot>[0]) => QQBotPort
@@ -45,6 +55,7 @@ export type QQBotFactory = (options: ConstructorParameters<typeof QQBot>[0]) => 
 export class QQHarnessBridge {
   private readonly log
   private bot: QQBotPort | undefined
+  private readonly approvals: QQApprovalManager
   private readonly conversations: ConversationManager
   private readonly seen: SeenMessageIds
   private readonly abort = new AbortController()
@@ -58,7 +69,16 @@ export class QQHarnessBridge {
   ) {
     if (!isAbsolute(config.cwd)) throw new Error(`qqbot-channel: cwd must be absolute, got ${JSON.stringify(config.cwd)}`)
     this.log = ctx.logger('deepseek-harness-qqbot')
-    this.conversations = new ConversationManager(ctx, config, (target, file) => this.sendLocalFile(target, file))
+    this.approvals = new QQApprovalManager(
+      config.approvalTimeoutMs,
+      (target, content, keyboard) => this.sendApproval(target, content, keyboard),
+    )
+    this.conversations = new ConversationManager(
+      ctx,
+      config,
+      (target, file) => this.sendLocalFile(target, file),
+      (request, turn) => this.answerApproval(request, turn),
+    )
     this.seen = new SeenMessageIds(config.maxSeenMessageIds)
   }
 
@@ -76,7 +96,7 @@ export class QQHarnessBridge {
       markdownSupport: this.config.markdownSupport,
       tokenPrefetch: 'sync',
       logger: sdkLogger,
-      userAgent: 'DeepSeek-Harness-QQBot/0.1.0',
+      userAgent: 'DeepSeek-Harness-QQBot/0.1.1',
     })
     bot.use(
       accessPolicy({
@@ -94,6 +114,13 @@ export class QQHarnessBridge {
         await this.handleMessage(message)
       } catch (error) {
         if (!this.stopping) this.log.error('Unhandled QQ message %s failure: %s', message.messageId, String(error))
+      }
+    })
+    bot.on('interaction', async (_interactionContext, event) => {
+      try {
+        await this.handleInteraction(event)
+      } catch (error) {
+        if (!this.stopping) this.log.error('Unhandled QQ interaction %s failure: %s', event.id, String(error))
       }
     })
     return bot
@@ -147,6 +174,7 @@ export class QQHarnessBridge {
   async stop(): Promise<void> {
     if (this.stopping) return
     this.stopping = true
+    this.approvals.dispose()
     this.abort.abort()
     this.bot?.stop()
     await Promise.allSettled([
@@ -237,6 +265,48 @@ export class QQHarnessBridge {
       }
     }
     throw lastError
+  }
+
+  private async sendApproval(target: ReplyTarget, text: string, keyboard: InlineKeyboard): Promise<void> {
+    let lastError: unknown
+    for (let attempt = 0; attempt <= this.config.sendRetries; attempt += 1) {
+      try {
+        await withTimeout(
+          this.requireBot().sendTextWithKeyboard(target, text, keyboard),
+          this.config.sendTimeoutMs,
+          'QQ approval send',
+        )
+        return
+      } catch (error) {
+        lastError = error
+        if (attempt < this.config.sendRetries) await new Promise(resolve => setTimeout(resolve, 250 * (attempt + 1)))
+      }
+    }
+    throw lastError
+  }
+
+  private async answerApproval(
+    request: ApprovalRequest,
+    turn: QQApprovalTurn,
+  ): Promise<ApprovalOutcome | undefined> {
+    try {
+      return await this.approvals.request(request, turn)
+    } catch (error) {
+      this.log.warn('QQ approval prompt failed; delegating to another approval channel: %s', String(error))
+      return undefined
+    }
+  }
+
+  private async handleInteraction(event: InteractionEvent): Promise<void> {
+    const result = this.approvals.handleInteraction(event)
+    if (result === 'ignored') return
+    const code = result === 'unauthorized'
+      ? INTERACTION_NO_PERMISSION
+      : result === 'expired'
+        ? INTERACTION_DUPLICATE
+        : INTERACTION_SUCCESS
+    if (result === 'unauthorized') this.log.warn('Rejected unauthorized QQ approval interaction %s', event.id)
+    await this.requireBot().acknowledgeInteraction(event.id, code)
   }
 
   private async sendImage(target: ReplyTarget, data: Buffer): Promise<void> {

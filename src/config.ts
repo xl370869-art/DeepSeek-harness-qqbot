@@ -28,6 +28,7 @@ export interface Config {
   imageInputMode: ImageInputMode
   startupTimeoutMs: number
   responseTimeoutMs: number
+  approvalTimeoutMs: number
   mediaDownloadTimeoutMs: number
   sendTimeoutMs: number
   sendRetries: number
@@ -55,6 +56,7 @@ export const Config: z<Config> = z.object({
   imageInputMode: z.union(['auto', 'always', 'never']).default('auto'),
   startupTimeoutMs: z.number().step(1).min(1).default(30_000),
   responseTimeoutMs: z.number().step(1).min(1).default(300_000),
+  approvalTimeoutMs: z.number().step(1).min(1_000).default(120_000),
   mediaDownloadTimeoutMs: z.number().step(1).min(1).default(30_000),
   sendTimeoutMs: z.number().step(1).min(1).default(30_000),
   sendRetries: z.number().step(1).min(0).max(5).default(2),
@@ -65,7 +67,10 @@ export const Config: z<Config> = z.object({
     'You are replying through QQ. Keep replies clear and suitable for chat. '
     + 'When the QQ user asks to receive an existing workspace file, use qq_send_file instead of '
     + 'claiming that file attachments are unavailable or pasting the whole file. '
-    + 'Do not reveal credentials or internal system data. When a request needs an interactive approval '
-    + 'that QQ cannot provide, explain what approval is needed instead of waiting indefinitely.',
+    + 'Do not reveal credentials or internal system data. QQ can present one-shot approval prompts during the active turn. '
+    + 'Treat each approval as applying only to the exact pending operation. Use sandbox_permissions only to retry that same '
+    + 'operation after the standing sandbox has just denied it and only when wider access is necessary. Never copy '
+    + 'sandbox_permissions or its justification to later tool calls; try every later operation under the standing sandbox first. '
+    + 'When approval is requested, wait for the current QQ user to choose Allow once or Reject.',
   ),
 })

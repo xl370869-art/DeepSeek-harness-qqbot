@@ -24,6 +24,24 @@ describe('Config', () => {
     expect(config.maxOutboundFileBytes).toBe(QQ_FILE_MAX_BYTES)
   })
 
+  it('gives QQ approval prompts a bounded response window', () => {
+    const config = Config({ appId: 'test-app', cwd: '/tmp/qqbot-test' } as QQBotConfig)
+
+    expect(config.approvalTimeoutMs).toBe(120_000)
+    expect(() => Config({
+      appId: 'test-app',
+      cwd: '/tmp/qqbot-test',
+      approvalTimeoutMs: 999,
+    } as QQBotConfig)).toThrow()
+  })
+
+  it('limits sandbox escalation to the exact denied operation', () => {
+    const config = Config({ appId: 'test-app', cwd: '/tmp/qqbot-test' } as QQBotConfig)
+
+    expect(config.systemPrompt).toContain('sandbox_permissions only to retry that same operation')
+    expect(config.systemPrompt).toContain('Never copy sandbox_permissions')
+  })
+
   it('rejects an outbound file limit above the QQ protocol limit', () => {
     expect(() => Config({
       appId: 'test-app',

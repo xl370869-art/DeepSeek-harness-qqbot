@@ -7,6 +7,189 @@ import {
   QQBot
 } from "@tencent-connect/qqbot-nodejs";
 
+// src/approval.ts
+import { randomBytes } from "crypto";
+var BUTTON_PREFIX = "dsh-approval";
+var MAX_REASON_CHARS = 600;
+var MAX_PREVIEW_CHARS = 1e3;
+var QQApprovalManager = class {
+  constructor(timeoutMs, send) {
+    this.timeoutMs = timeoutMs;
+    this.send = send;
+  }
+  timeoutMs;
+  send;
+  pending = /* @__PURE__ */ new Map();
+  disposed = false;
+  /**
+   * Push one approval prompt and wait for its matching QQ interaction.
+   * @param request - Harness approval request for the current tool call.
+   * @param turn - QQ conversation and actor that initiated the active turn.
+   * @returns The one-shot QQ decision, rejection on timeout, or cancellation when withdrawn.
+   * @throws When the proactive QQ message cannot be sent so another answerer may take over.
+   */
+  async request(request, turn) {
+    if (this.disposed) throw new Error("QQ approval manager is stopped");
+    if (request.signal?.aborted === true) return "cancelled";
+    const token = this.nextToken();
+    const decision = Promise.withResolvers();
+    const onAbort = () => {
+      this.settle(token, "cancelled");
+    };
+    const timeout = setTimeout(() => {
+      this.settle(token, "rejected");
+    }, this.timeoutMs);
+    const pending = {
+      token,
+      turn,
+      signal: request.signal,
+      resolve: decision.resolve,
+      timeout,
+      onAbort
+    };
+    this.pending.set(token, pending);
+    request.signal?.addEventListener("abort", onAbort, { once: true });
+    try {
+      await this.send(
+        proactiveTarget(turn.target),
+        approvalText(request, this.timeoutMs),
+        approvalKeyboard(token)
+      );
+    } catch (error) {
+      if (this.pending.get(token) !== pending) return await decision.promise;
+      this.withdraw(pending);
+      throw error;
+    }
+    return await decision.promise;
+  }
+  /**
+   * Validate and consume one QQ button callback.
+   * @param event - QQ interaction event received from the Gateway.
+   * @returns Whether this manager ignored, accepted, rejected, or refused the interaction.
+   */
+  handleInteraction(event) {
+    const parsed = parseButtonData(event.data.resolved.button_data);
+    if (parsed === void 0) return "ignored";
+    const pending = this.pending.get(parsed.token);
+    if (pending === void 0) return "expired";
+    if (!isAuthorizedInteraction(event, pending.turn)) return "unauthorized";
+    const outcome = parsed.action === "allow" ? "allowed-once" : "rejected";
+    this.settle(parsed.token, outcome);
+    return parsed.action === "allow" ? "allowed" : "rejected";
+  }
+  /** Cancel every unresolved approval before bridge teardown waits for active turns. */
+  dispose() {
+    if (this.disposed) return;
+    this.disposed = true;
+    for (const token of [...this.pending.keys()]) this.settle(token, "cancelled");
+  }
+  nextToken() {
+    for (; ; ) {
+      const token = randomBytes(12).toString("base64url");
+      if (!this.pending.has(token)) return token;
+    }
+  }
+  settle(token, outcome) {
+    const pending = this.pending.get(token);
+    if (pending === void 0) return false;
+    this.withdraw(pending);
+    pending.resolve(outcome);
+    return true;
+  }
+  withdraw(pending) {
+    if (!this.pending.delete(pending.token)) return;
+    clearTimeout(pending.timeout);
+    pending.signal?.removeEventListener("abort", pending.onAbort);
+  }
+};
+function proactiveTarget(target) {
+  return { scope: target.scope, targetId: target.targetId };
+}
+function approvalKeyboard(token) {
+  return {
+    content: {
+      rows: [{
+        buttons: [
+          approvalButton("allow", "\u2705 \u5141\u8BB8\u4E00\u6B21", "\u5DF2\u5141\u8BB8", token, 1),
+          approvalButton("reject", "\u274C \u62D2\u7EDD", "\u5DF2\u62D2\u7EDD", token, 0)
+        ]
+      }]
+    }
+  };
+}
+function approvalButton(action, label, visitedLabel, token, style) {
+  return {
+    id: action,
+    render_data: { label, visited_label: visitedLabel, style },
+    action: {
+      type: 1,
+      permission: { type: 2 },
+      data: `${BUTTON_PREFIX}:${token}:${action}`,
+      click_limit: 1
+    },
+    group_id: "approval"
+  };
+}
+function approvalText(request, timeoutMs) {
+  const lines = [
+    "\u{1F510} \u64CD\u4F5C\u9700\u8981\u6279\u51C6",
+    "",
+    `\u5DE5\u5177\uFF1A${request.toolName}`
+  ];
+  if (request.reason?.trim()) lines.push(`\u539F\u56E0\uFF1A${truncate(request.reason.trim(), MAX_REASON_CHARS)}`);
+  const preview = callPreview(request);
+  if (preview !== void 0) lines.push(`${preview.label}\uFF1A`, preview.value);
+  lines.push("", `\u8BF7\u5728 ${Math.ceil(timeoutMs / 1e3)} \u79D2\u5185\u9009\u62E9\u3002\u5141\u8BB8\u4EC5\u5BF9\u672C\u6B21\u64CD\u4F5C\u6709\u6548\u3002`);
+  return lines.join("\n");
+}
+function callPreview(request) {
+  if (request.callId === void 0) return void 0;
+  const event = [...request.agent.session.events].reverse().find(
+    (candidate) => candidate.type === "tool/call" && candidate.data.callId === request.callId
+  );
+  if (event?.type !== "tool/call") return void 0;
+  let args;
+  try {
+    args = JSON.parse(event.data.arguments);
+  } catch {
+    return void 0;
+  }
+  if (!isRecord(args)) return void 0;
+  const candidates = [
+    { key: "command", label: "\u547D\u4EE4" },
+    { key: "path", label: "\u8DEF\u5F84" },
+    { key: "url", label: "URL" },
+    { key: "query", label: "\u67E5\u8BE2" }
+  ];
+  for (const candidate of candidates) {
+    const value = args[candidate.key];
+    if (typeof value === "string" && value.trim()) {
+      return { label: candidate.label, value: truncate(value.trim(), MAX_PREVIEW_CHARS) };
+    }
+  }
+  return void 0;
+}
+function parseButtonData(data) {
+  if (data === void 0) return void 0;
+  const [prefix, token, action, extra] = data.split(":");
+  if (prefix !== BUTTON_PREFIX || token === void 0 || token.length === 0 || extra !== void 0) return void 0;
+  if (action !== "allow" && action !== "reject") return void 0;
+  return { token, action };
+}
+function isAuthorizedInteraction(event, turn) {
+  const actor = event.group_member_openid ?? event.user_openid ?? event.data.resolved.user_id;
+  if (actor !== turn.senderId) return false;
+  if (turn.target.scope === "group") return event.group_openid === turn.target.targetId;
+  return event.group_openid === void 0;
+}
+function isRecord(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+function truncate(value, maxChars) {
+  if (value.length <= maxChars) return value;
+  return `${value.slice(0, maxChars - 1)}\u2026`;
+}
+
 // src/conversations.ts
 import { resolveSessionPreset } from "@deepseek-ai/dsh-agent-presets";
 import { createUserMessage } from "@deepseek-ai/dsh-llm";
@@ -192,18 +375,20 @@ var SeenMessageIds = class {
 
 // src/conversations.ts
 var ConversationManager = class {
-  constructor(ctx, config, sendFile) {
+  constructor(ctx, config, sendFile, answerApproval) {
     this.ctx = ctx;
     this.config = config;
     this.sendFile = sendFile;
+    this.answerApproval = answerApproval;
   }
   ctx;
   config;
   sendFile;
+  answerApproval;
   bindings = /* @__PURE__ */ new Map();
   creations = /* @__PURE__ */ new Map();
   queues = /* @__PURE__ */ new Map();
-  activeReplyTargets = /* @__PURE__ */ new Map();
+  activeTurns = /* @__PURE__ */ new Map();
   persistedIds = /* @__PURE__ */ new Set();
   /** Snapshot persisted identities once before accepting traffic. */
   async initialize() {
@@ -234,7 +419,7 @@ var ConversationManager = class {
     await Promise.allSettled(this.queues.values());
     await Promise.allSettled([...this.bindings.values()].map((binding) => binding.release()));
     this.bindings.clear();
-    this.activeReplyTargets.clear();
+    this.activeTurns.clear();
   }
   async processNow(id, message) {
     const binding = await this.getOrCreate(id);
@@ -242,13 +427,13 @@ var ConversationManager = class {
     const content = await inboundContent(this.ctx, this.config, message, await this.includeImages(agent));
     await withTimeout(agent.whenIdle(), this.config.responseTimeoutMs, "DeepSeek Harness conversation availability");
     const start = agent.session.events.length;
-    this.activeReplyTargets.set(id, message.replyTarget);
+    this.activeTurns.set(id, { target: message.replyTarget, senderId: message.senderId });
     try {
       agent.followup(createUserMessage({ content, source: { kind: "user" } }));
       await withTimeout(agent.whenIdle(), this.config.responseTimeoutMs, "DeepSeek Harness response");
       return await this.collectReply(agent, agent.session.events.slice(start));
     } finally {
-      this.activeReplyTargets.delete(id);
+      this.activeTurns.delete(id);
     }
   }
   async includeImages(agent) {
@@ -314,24 +499,24 @@ var ConversationManager = class {
       throw error;
     }
     this.persistedIds.add(id);
-    handle.agent.inject(createUserMessage({
-      content: [{ type: "text", text: this.config.systemPrompt }],
-      source: { kind: "plugin", plugin: "deepseek-harness-qqbot", form: "instructions" }
-    }));
     return this.ownAgent(handle);
   }
   ownAgent(handle) {
     return { agent: handle.agent, release: () => handle.dispose() };
   }
   borrowAgent(agent, id) {
+    const disposeInstructions = this.registerQQInstructions(agent.ctx, id);
     const disposeTool = this.registerFileTool(agent.ctx, id);
+    const disposeApproval = this.registerApprovalAnswerer(agent.ctx, id);
     let released = false;
     return {
       agent,
       release: async () => {
         if (released) return;
         released = true;
+        disposeApproval();
         disposeTool();
+        disposeInstructions();
       }
     };
   }
@@ -340,7 +525,24 @@ var ConversationManager = class {
   }
   async setupAgent(agentCtx, agentPreset, id) {
     await this.ctx.agentPresets.mount(agentCtx, agentPreset);
+    this.registerQQInstructions(agentCtx, id);
     this.registerFileTool(agentCtx, id);
+    this.registerApprovalAnswerer(agentCtx, id);
+  }
+  registerQQInstructions(agentCtx, id) {
+    return agentCtx.systemPrompt.section({
+      name: "channel:qq",
+      order: 190,
+      text: () => this.activeTurns.has(id) ? this.config.systemPrompt : ""
+    });
+  }
+  registerApprovalAnswerer(agentCtx, id) {
+    return agentCtx.on("approval/request", async (request, next) => {
+      const turn = this.activeTurns.get(id);
+      if (turn === void 0) return await next();
+      const outcome = await this.answerApproval(request, turn);
+      return outcome ?? await next();
+    }, { prepend: true });
   }
   registerFileTool(agentCtx, id) {
     return agentCtx.tools.register(defineTool({
@@ -368,14 +570,14 @@ var ConversationManager = class {
         }]
       },
       execute: async (args, exec) => {
-        const target = this.activeReplyTargets.get(id);
-        if (target === void 0) {
+        const turn = this.activeTurns.get(id);
+        if (turn === void 0) {
           throw new Error("qq_send_file: no active QQ turn; this tool cannot send files from another channel");
         }
         exec.signal.throwIfAborted();
         const file = await resolveOutboundFile(this.config.cwd, args.path, this.config.maxOutboundFileBytes);
         exec.signal.throwIfAborted();
-        await this.sendFile(target, file);
+        await this.sendFile(turn.target, file);
         return { name: file.name, bytes: file.bytes };
       },
       presentCall: (args) => ({
@@ -422,6 +624,9 @@ var OUTBOUND_TEST_PNG = Buffer.from(
   "base64"
 );
 var OUTBOUND_TEST_FILE = Buffer.from("DeepSeek Harness QQBot file upload test\n", "utf8");
+var INTERACTION_SUCCESS = 0;
+var INTERACTION_DUPLICATE = 3;
+var INTERACTION_NO_PERMISSION = 4;
 var QQHarnessBridge = class {
   constructor(ctx, config, botFactory = (options) => new QQBot(options)) {
     this.ctx = ctx;
@@ -429,7 +634,16 @@ var QQHarnessBridge = class {
     this.botFactory = botFactory;
     if (!isAbsolute2(config.cwd)) throw new Error(`qqbot-channel: cwd must be absolute, got ${JSON.stringify(config.cwd)}`);
     this.log = ctx.logger("deepseek-harness-qqbot");
-    this.conversations = new ConversationManager(ctx, config, (target, file) => this.sendLocalFile(target, file));
+    this.approvals = new QQApprovalManager(
+      config.approvalTimeoutMs,
+      (target, content, keyboard) => this.sendApproval(target, content, keyboard)
+    );
+    this.conversations = new ConversationManager(
+      ctx,
+      config,
+      (target, file) => this.sendLocalFile(target, file),
+      (request, turn) => this.answerApproval(request, turn)
+    );
     this.seen = new SeenMessageIds(config.maxSeenMessageIds);
   }
   ctx;
@@ -437,6 +651,7 @@ var QQHarnessBridge = class {
   botFactory;
   log;
   bot;
+  approvals;
   conversations;
   seen;
   abort = new AbortController();
@@ -456,7 +671,7 @@ var QQHarnessBridge = class {
       markdownSupport: this.config.markdownSupport,
       tokenPrefetch: "sync",
       logger: sdkLogger,
-      userAgent: "DeepSeek-Harness-QQBot/0.1.0"
+      userAgent: "DeepSeek-Harness-QQBot/0.1.1"
     });
     bot.use(
       accessPolicy({
@@ -474,6 +689,13 @@ var QQHarnessBridge = class {
         await this.handleMessage(message);
       } catch (error) {
         if (!this.stopping) this.log.error("Unhandled QQ message %s failure: %s", message.messageId, String(error));
+      }
+    });
+    bot.on("interaction", async (_interactionContext, event) => {
+      try {
+        await this.handleInteraction(event);
+      } catch (error) {
+        if (!this.stopping) this.log.error("Unhandled QQ interaction %s failure: %s", event.id, String(error));
       }
     });
     return bot;
@@ -524,6 +746,7 @@ var QQHarnessBridge = class {
   async stop() {
     if (this.stopping) return;
     this.stopping = true;
+    this.approvals.dispose();
     this.abort.abort();
     this.bot?.stop();
     await Promise.allSettled([
@@ -612,6 +835,38 @@ var QQHarnessBridge = class {
     }
     throw lastError;
   }
+  async sendApproval(target, text, keyboard) {
+    let lastError;
+    for (let attempt = 0; attempt <= this.config.sendRetries; attempt += 1) {
+      try {
+        await withTimeout(
+          this.requireBot().sendTextWithKeyboard(target, text, keyboard),
+          this.config.sendTimeoutMs,
+          "QQ approval send"
+        );
+        return;
+      } catch (error) {
+        lastError = error;
+        if (attempt < this.config.sendRetries) await new Promise((resolve2) => setTimeout(resolve2, 250 * (attempt + 1)));
+      }
+    }
+    throw lastError;
+  }
+  async answerApproval(request, turn) {
+    try {
+      return await this.approvals.request(request, turn);
+    } catch (error) {
+      this.log.warn("QQ approval prompt failed; delegating to another approval channel: %s", String(error));
+      return void 0;
+    }
+  }
+  async handleInteraction(event) {
+    const result = this.approvals.handleInteraction(event);
+    if (result === "ignored") return;
+    const code = result === "unauthorized" ? INTERACTION_NO_PERMISSION : result === "expired" ? INTERACTION_DUPLICATE : INTERACTION_SUCCESS;
+    if (result === "unauthorized") this.log.warn("Rejected unauthorized QQ approval interaction %s", event.id);
+    await this.requireBot().acknowledgeInteraction(event.id, code);
+  }
   async sendImage(target, data) {
     let lastError;
     for (let attempt = 0; attempt <= this.config.sendRetries; attempt += 1) {
@@ -659,6 +914,7 @@ var Config = z.object({
   imageInputMode: z.union(["auto", "always", "never"]).default("auto"),
   startupTimeoutMs: z.number().step(1).min(1).default(3e4),
   responseTimeoutMs: z.number().step(1).min(1).default(3e5),
+  approvalTimeoutMs: z.number().step(1).min(1e3).default(12e4),
   mediaDownloadTimeoutMs: z.number().step(1).min(1).default(3e4),
   sendTimeoutMs: z.number().step(1).min(1).default(3e4),
   sendRetries: z.number().step(1).min(0).max(5).default(2),
@@ -666,7 +922,7 @@ var Config = z.object({
   maxSeenMessageIds: z.number().step(1).min(100).max(1e5).default(5e3),
   maxOutboundFileBytes: z.number().step(1).min(1).max(QQ_FILE_MAX_BYTES).default(QQ_FILE_MAX_BYTES),
   systemPrompt: z.string().default(
-    "You are replying through QQ. Keep replies clear and suitable for chat. When the QQ user asks to receive an existing workspace file, use qq_send_file instead of claiming that file attachments are unavailable or pasting the whole file. Do not reveal credentials or internal system data. When a request needs an interactive approval that QQ cannot provide, explain what approval is needed instead of waiting indefinitely."
+    "You are replying through QQ. Keep replies clear and suitable for chat. When the QQ user asks to receive an existing workspace file, use qq_send_file instead of claiming that file attachments are unavailable or pasting the whole file. Do not reveal credentials or internal system data. QQ can present one-shot approval prompts during the active turn. Treat each approval as applying only to the exact pending operation. Use sandbox_permissions only to retry that same operation after the standing sandbox has just denied it and only when wider access is necessary. Never copy sandbox_permissions or its justification to later tool calls; try every later operation under the standing sandbox first. When approval is requested, wait for the current QQ user to choose Allow once or Reject."
   )
 });
 
@@ -676,10 +932,12 @@ var inject = [
   "agentDefaultModel",
   "agentPresets",
   "agents",
+  "approval",
   "attachments",
   "credentials",
   "llm",
-  "sessionPersistence"
+  "sessionPersistence",
+  "systemPrompt"
 ];
 async function apply(ctx, config) {
   const bridge = new QQHarnessBridge(ctx, config);

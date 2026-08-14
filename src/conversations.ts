@@ -5,8 +5,11 @@ import { resolveSessionPreset } from '@deepseek-ai/dsh-agent-presets'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { SessionId, type SessionEvent } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-session-persistence'
+import type {} from '@deepseek-ai/dsh-system-prompt'
 import { defineTool } from '@deepseek-ai/dsh-tools'
+import type { ApprovalOutcome, ApprovalRequest } from '@deepseek-ai/dsh-user-approval'
 import type { QQBotInboundMessage, ReplyTarget } from '@tencent-connect/qqbot-nodejs'
+import type { QQApprovalTurn } from './approval.js'
 import type { Config } from './config.js'
 import { inboundContent } from './inbound.js'
 import { resolveOutboundFile, type OutboundFile } from './outbound-file.js'
@@ -21,6 +24,12 @@ export interface ConversationReply {
 /** Upload one validated local file to the active QQ reply target. */
 export type ConversationFileSender = (target: ReplyTarget, file: OutboundFile) => Promise<void>
 
+/** Answer one approval for the active QQ turn, or delegate by returning `undefined`. */
+export type ConversationApprovalAnswerer = (
+  request: ApprovalRequest,
+  turn: QQApprovalTurn,
+) => Promise<ApprovalOutcome | undefined>
+
 /** One live agent plus only the lifecycle capability this manager owns. */
 interface ConversationAgentBinding {
   agent: Agent
@@ -32,13 +41,14 @@ export class ConversationManager {
   private readonly bindings = new Map<string, ConversationAgentBinding>()
   private readonly creations = new Map<string, Promise<ConversationAgentBinding>>()
   private readonly queues = new Map<string, Promise<unknown>>()
-  private readonly activeReplyTargets = new Map<string, ReplyTarget>()
+  private readonly activeTurns = new Map<string, QQApprovalTurn>()
   private persistedIds = new Set<string>()
 
   constructor(
     private readonly ctx: Context,
     private readonly config: Config,
     private readonly sendFile: ConversationFileSender,
+    private readonly answerApproval: ConversationApprovalAnswerer,
   ) {}
 
   /** Snapshot persisted identities once before accepting traffic. */
@@ -73,7 +83,7 @@ export class ConversationManager {
     await Promise.allSettled(this.queues.values())
     await Promise.allSettled([...this.bindings.values()].map(binding => binding.release()))
     this.bindings.clear()
-    this.activeReplyTargets.clear()
+    this.activeTurns.clear()
   }
 
   private async processNow(id: string, message: QQBotInboundMessage): Promise<ConversationReply> {
@@ -82,13 +92,13 @@ export class ConversationManager {
     const content = await inboundContent(this.ctx, this.config, message, await this.includeImages(agent))
     await withTimeout(agent.whenIdle(), this.config.responseTimeoutMs, 'DeepSeek Harness conversation availability')
     const start = agent.session.events.length
-    this.activeReplyTargets.set(id, message.replyTarget)
+    this.activeTurns.set(id, { target: message.replyTarget, senderId: message.senderId })
     try {
       agent.followup(createUserMessage({ content, source: { kind: 'user' } }))
       await withTimeout(agent.whenIdle(), this.config.responseTimeoutMs, 'DeepSeek Harness response')
       return await this.collectReply(agent, agent.session.events.slice(start))
     } finally {
-      this.activeReplyTargets.delete(id)
+      this.activeTurns.delete(id)
     }
   }
 
@@ -160,10 +170,6 @@ export class ConversationManager {
       throw error
     }
     this.persistedIds.add(id)
-    handle.agent.inject(createUserMessage({
-      content: [{ type: 'text', text: this.config.systemPrompt }],
-      source: { kind: 'plugin', plugin: 'deepseek-harness-qqbot', form: 'instructions' },
-    }))
     return this.ownAgent(handle)
   }
 
@@ -172,14 +178,18 @@ export class ConversationManager {
   }
 
   private borrowAgent(agent: Agent, id: string): ConversationAgentBinding {
+    const disposeInstructions = this.registerQQInstructions(agent.ctx, id)
     const disposeTool = this.registerFileTool(agent.ctx, id)
+    const disposeApproval = this.registerApprovalAnswerer(agent.ctx, id)
     let released = false
     return {
       agent,
       release: async () => {
         if (released) return
         released = true
+        disposeApproval()
         disposeTool()
+        disposeInstructions()
       },
     }
   }
@@ -190,7 +200,26 @@ export class ConversationManager {
 
   private async setupAgent(agentCtx: Context, agentPreset: string, id: string): Promise<void> {
     await this.ctx.agentPresets.mount(agentCtx, agentPreset)
+    this.registerQQInstructions(agentCtx, id)
     this.registerFileTool(agentCtx, id)
+    this.registerApprovalAnswerer(agentCtx, id)
+  }
+
+  private registerQQInstructions(agentCtx: Context, id: string): () => void {
+    return agentCtx.systemPrompt.section({
+      name: 'channel:qq',
+      order: 190,
+      text: () => this.activeTurns.has(id) ? this.config.systemPrompt : '',
+    })
+  }
+
+  private registerApprovalAnswerer(agentCtx: Context, id: string): () => boolean {
+    return agentCtx.on('approval/request', async (request, next) => {
+      const turn = this.activeTurns.get(id)
+      if (turn === undefined) return await next()
+      const outcome = await this.answerApproval(request, turn)
+      return outcome ?? await next()
+    }, { prepend: true })
   }
 
   private registerFileTool(agentCtx: Context, id: string): () => void {
@@ -221,14 +250,14 @@ export class ConversationManager {
         }],
       },
       execute: async (args, exec) => {
-        const target = this.activeReplyTargets.get(id)
-        if (target === undefined) {
+        const turn = this.activeTurns.get(id)
+        if (turn === undefined) {
           throw new Error('qq_send_file: no active QQ turn; this tool cannot send files from another channel')
         }
         exec.signal.throwIfAborted()
         const file = await resolveOutboundFile(this.config.cwd, args.path, this.config.maxOutboundFileBytes)
         exec.signal.throwIfAborted()
-        await this.sendFile(target, file)
+        await this.sendFile(turn.target, file)
         return { name: file.name, bytes: file.bytes }
       },
       presentCall: args => ({

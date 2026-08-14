@@ -1,7 +1,7 @@
 import * as z from '@deepseek-ai/schemastery';
 import z__default from '@deepseek-ai/schemastery';
 import { Context } from '@deepseek-ai/cordis';
-import { QQBot, QQBotInboundMessage, ReplyTarget } from '@tencent-connect/qqbot-nodejs';
+import { QQBot, QQBotInboundMessage, InteractionEvent, ReplyTarget, InlineKeyboard } from '@tencent-connect/qqbot-nodejs';
 
 /** Access policy for one QQ chat scope. */
 type AccessMode = 'open' | 'allowlist' | 'disabled';
@@ -25,6 +25,7 @@ interface Config {
     imageInputMode: ImageInputMode;
     startupTimeoutMs: number;
     responseTimeoutMs: number;
+    approvalTimeoutMs: number;
     mediaDownloadTimeoutMs: number;
     sendTimeoutMs: number;
     sendRetries: number;
@@ -41,10 +42,12 @@ interface QQBotPort {
     on(event: 'ready' | 'resumed', handler: (data: unknown) => void): this;
     on(event: 'error', handler: (error: Error) => void): this;
     on(event: 'message', handler: (ctx: unknown, message: QQBotInboundMessage) => void | Promise<void>): this;
+    on(event: 'interaction', handler: (ctx: unknown, event: InteractionEvent) => void | Promise<void>): this;
     use(...middleware: Parameters<QQBot['use']>): this;
     start(signal?: AbortSignal): Promise<void>;
     stop(): void;
     sendText(target: ReplyTarget, content: string): Promise<unknown>;
+    sendTextWithKeyboard(target: ReplyTarget, content: string, keyboard: InlineKeyboard): Promise<unknown>;
     sendTyping(target: ReplyTarget, durationSec?: number): Promise<unknown>;
     sendImage(target: ReplyTarget, source: {
         buffer: Buffer;
@@ -58,6 +61,7 @@ interface QQBotPort {
         content?: string;
         fileName?: string;
     }): Promise<unknown>;
+    acknowledgeInteraction(interactionId: string, code?: number, data?: Record<string, unknown>): Promise<void>;
 }
 type QQBotFactory = (options: ConstructorParameters<typeof QQBot>[0]) => QQBotPort;
 /** Live QQ Gateway ↔ DeepSeek Harness bridge. */
@@ -67,6 +71,7 @@ declare class QQHarnessBridge {
     private readonly botFactory;
     private readonly log;
     private bot;
+    private readonly approvals;
     private readonly conversations;
     private readonly seen;
     private readonly abort;
@@ -80,6 +85,9 @@ declare class QQHarnessBridge {
     stop(): Promise<void>;
     private handleMessage;
     private sendText;
+    private sendApproval;
+    private answerApproval;
+    private handleInteraction;
     private sendImage;
     private sendLocalFile;
     private requireBot;

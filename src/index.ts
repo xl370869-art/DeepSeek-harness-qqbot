@@ -9,10 +9,12 @@ export const inject = [
   'agentDefaultModel',
   'agentPresets',
   'agents',
+  'approval',
   'attachments',
   'credentials',
   'llm',
   'sessionPersistence',
+  'systemPrompt',
 ]
 export { Config }
 export type { QQBotConfig as ConfigType }
