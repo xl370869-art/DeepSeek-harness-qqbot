@@ -1,5 +1,5 @@
 // src/bridge.ts
-import { isAbsolute } from "path";
+import { isAbsolute as isAbsolute2 } from "path";
 import { credentialRef } from "@deepseek-ai/dsh-credentials";
 import {
   accessPolicy,
@@ -8,8 +8,10 @@ import {
 } from "@tencent-connect/qqbot-nodejs";
 
 // src/conversations.ts
+import { resolveSessionPreset } from "@deepseek-ai/dsh-agent-presets";
 import { createUserMessage } from "@deepseek-ai/dsh-llm";
 import { SessionId } from "@deepseek-ai/dsh-session";
+import { defineTool } from "@deepseek-ai/dsh-tools";
 
 // src/inbound.ts
 var IMAGE_MEDIA_TYPES = /* @__PURE__ */ new Set([
@@ -98,6 +100,46 @@ async function downloadBounded(url, maxBytes, timeoutMs) {
   return data;
 }
 
+// src/outbound-file.ts
+import { realpath, stat } from "fs/promises";
+import { basename, isAbsolute, relative, resolve, sep } from "path";
+function isMissing(error) {
+  return typeof error === "object" && error !== null && "code" in error && error.code === "ENOENT";
+}
+function isOutside(root, candidate) {
+  const pathFromRoot = relative(root, candidate);
+  return pathFromRoot === ".." || pathFromRoot.startsWith(`..${sep}`) || isAbsolute(pathFromRoot);
+}
+async function resolveOutboundFile(cwd, requestedPath, maxBytes) {
+  if (requestedPath.trim().length === 0) throw new Error("qq_send_file: path must not be empty");
+  let root;
+  try {
+    root = await realpath(cwd);
+  } catch (error) {
+    if (isMissing(error)) throw new Error(`qq_send_file: configured cwd does not exist: ${JSON.stringify(cwd)}`);
+    throw error;
+  }
+  const rootInfo = await stat(root);
+  if (!rootInfo.isDirectory()) throw new Error(`qq_send_file: configured cwd is not a directory: ${JSON.stringify(cwd)}`);
+  const unresolved = isAbsolute(requestedPath) ? requestedPath : resolve(root, requestedPath);
+  let path;
+  try {
+    path = await realpath(unresolved);
+  } catch (error) {
+    if (isMissing(error)) throw new Error(`qq_send_file: file does not exist: ${JSON.stringify(requestedPath)}`);
+    throw error;
+  }
+  if (isOutside(root, path)) {
+    throw new Error(`qq_send_file: file resolves outside configured cwd: ${JSON.stringify(requestedPath)}`);
+  }
+  const info = await stat(path);
+  if (!info.isFile()) throw new Error(`qq_send_file: path is not a regular file: ${JSON.stringify(requestedPath)}`);
+  if (info.size > maxBytes) {
+    throw new Error(`qq_send_file: file is ${info.size} bytes; configured limit is ${maxBytes} bytes`);
+  }
+  return { path, name: basename(path), bytes: info.size };
+}
+
 // src/util.ts
 import { createHash } from "crypto";
 function sessionIdFor(accountId, message) {
@@ -105,7 +147,7 @@ function sessionIdFor(accountId, message) {
   const peer = scope === "group" ? message.groupOpenid : message.senderId;
   if (peer === void 0 || peer.length === 0) throw new Error(`QQ ${scope} message has no peer identifier`);
   const digest = createHash("sha256").update(`${accountId}\0${scope}\0${peer}`).digest("hex").slice(0, 32);
-  return `qqbot-v1-${scope}-${digest}`;
+  return `qqbot-v2-${scope}-${digest}`;
 }
 function splitReply(text, maxChars) {
   const chars = Array.from(text.trim());
@@ -150,15 +192,18 @@ var SeenMessageIds = class {
 
 // src/conversations.ts
 var ConversationManager = class {
-  constructor(ctx, config) {
+  constructor(ctx, config, sendFile) {
     this.ctx = ctx;
     this.config = config;
+    this.sendFile = sendFile;
   }
   ctx;
   config;
-  handles = /* @__PURE__ */ new Map();
+  sendFile;
+  bindings = /* @__PURE__ */ new Map();
   creations = /* @__PURE__ */ new Map();
   queues = /* @__PURE__ */ new Map();
+  activeReplyTargets = /* @__PURE__ */ new Map();
   persistedIds = /* @__PURE__ */ new Set();
   /** Snapshot persisted identities once before accepting traffic. */
   async initialize() {
@@ -179,7 +224,7 @@ var ConversationManager = class {
   /** Cancel active work for one QQ conversation. */
   cancel(message) {
     const id = sessionIdFor(this.config.accountId, message);
-    const agent = this.handles.get(id)?.agent ?? this.ctx.agents.get(SessionId(id));
+    const agent = this.bindings.get(id)?.agent ?? this.ctx.agents.get(SessionId(id));
     if (agent === void 0 || agent.status === "idle") return false;
     agent.cancel({ kind: "user" });
     return true;
@@ -187,17 +232,24 @@ var ConversationManager = class {
   /** Dispose every bridge-owned Agent after queued message work settles. */
   async dispose() {
     await Promise.allSettled(this.queues.values());
-    await Promise.allSettled([...this.handles.values()].map((handle) => handle.dispose()));
-    this.handles.clear();
+    await Promise.allSettled([...this.bindings.values()].map((binding) => binding.release()));
+    this.bindings.clear();
+    this.activeReplyTargets.clear();
   }
   async processNow(id, message) {
-    const handle = await this.getOrCreate(id);
-    const agent = handle.agent;
-    const start = agent.session.events.length;
+    const binding = await this.getOrCreate(id);
+    const agent = binding.agent;
     const content = await inboundContent(this.ctx, this.config, message, await this.includeImages(agent));
-    agent.followup(createUserMessage({ content, source: { kind: "user" } }));
-    await withTimeout(agent.whenIdle(), this.config.responseTimeoutMs, "DeepSeek Harness response");
-    return await this.collectReply(agent, agent.session.events.slice(start));
+    await withTimeout(agent.whenIdle(), this.config.responseTimeoutMs, "DeepSeek Harness conversation availability");
+    const start = agent.session.events.length;
+    this.activeReplyTargets.set(id, message.replyTarget);
+    try {
+      agent.followup(createUserMessage({ content, source: { kind: "user" } }));
+      await withTimeout(agent.whenIdle(), this.config.responseTimeoutMs, "DeepSeek Harness response");
+      return await this.collectReply(agent, agent.session.events.slice(start));
+    } finally {
+      this.activeReplyTargets.delete(id);
+    }
   }
   async includeImages(agent) {
     if (this.config.imageInputMode === "always") return true;
@@ -208,34 +260,132 @@ var ConversationManager = class {
     return info.inputModalities?.includes("image") ?? false;
   }
   async getOrCreate(id) {
-    const existing = this.handles.get(id);
-    if (existing !== void 0) return existing;
+    const sessionId = SessionId(id);
+    const existing = this.bindings.get(id);
+    if (existing !== void 0 && this.ctx.agents.get(sessionId) === existing.agent) return existing;
+    if (existing !== void 0) {
+      this.bindings.delete(id);
+      await existing.release();
+    }
     const pending = this.creations.get(id);
     if (pending !== void 0) return pending;
     const creation = this.createOrResume(id).finally(() => this.creations.delete(id));
     this.creations.set(id, creation);
-    const handle = await creation;
-    this.handles.set(id, handle);
-    return handle;
+    const binding = await creation;
+    this.bindings.set(id, binding);
+    return binding;
   }
   async createOrResume(id) {
     const sessionId = SessionId(id);
+    const live = this.ctx.agents.get(sessionId);
+    if (live !== void 0) return this.borrowAgent(live, id);
     const current = this.ctx.agentDefaultModel.currentSelection();
     const agentOptions = { provider: current.provider, model: current.model };
     if (this.persistedIds.has(id)) {
-      return this.ctx.agents.resume({ resumeSessionId: sessionId, agentOptions });
+      const inspected = await this.ctx.sessionPersistence.inspect(sessionId);
+      const agentPreset2 = resolveSessionPreset({
+        header: inspected.meta,
+        events: inspected.events
+      }) ?? this.resolveAgentPreset();
+      try {
+        return this.ownAgent(await this.ctx.agents.resume({
+          resumeSessionId: sessionId,
+          agentOptions,
+          setup: (agentCtx) => this.setupAgent(agentCtx, agentPreset2, id)
+        }));
+      } catch (error) {
+        const raced = this.ctx.agents.get(sessionId);
+        if (raced !== void 0) return this.borrowAgent(raced, id);
+        throw error;
+      }
     }
-    const handle = await this.ctx.agents.create({
-      sessionId,
-      meta: { cwd: this.config.cwd },
-      agentOptions
-    });
+    const agentPreset = this.resolveAgentPreset();
+    let handle;
+    try {
+      handle = await this.ctx.agents.create({
+        sessionId,
+        meta: { cwd: this.config.cwd, agentPreset },
+        agentOptions,
+        setup: (agentCtx) => this.setupAgent(agentCtx, agentPreset, id)
+      });
+    } catch (error) {
+      const raced = this.ctx.agents.get(sessionId);
+      if (raced !== void 0) return this.borrowAgent(raced, id);
+      throw error;
+    }
     this.persistedIds.add(id);
     handle.agent.inject(createUserMessage({
       content: [{ type: "text", text: this.config.systemPrompt }],
       source: { kind: "plugin", plugin: "deepseek-harness-qqbot", form: "instructions" }
     }));
-    return handle;
+    return this.ownAgent(handle);
+  }
+  ownAgent(handle) {
+    return { agent: handle.agent, release: () => handle.dispose() };
+  }
+  borrowAgent(agent, id) {
+    const disposeTool = this.registerFileTool(agent.ctx, id);
+    let released = false;
+    return {
+      agent,
+      release: async () => {
+        if (released) return;
+        released = true;
+        disposeTool();
+      }
+    };
+  }
+  resolveAgentPreset() {
+    return this.config.agentPreset ?? this.ctx.agentPresets.defaultId;
+  }
+  async setupAgent(agentCtx, agentPreset, id) {
+    await this.ctx.agentPresets.mount(agentCtx, agentPreset);
+    this.registerFileTool(agentCtx, id);
+  }
+  registerFileTool(agentCtx, id) {
+    return agentCtx.tools.register(defineTool({
+      name: "qq_send_file",
+      description: "Send one existing regular file from the configured workspace to the user who initiated the current QQ turn. Use this when the QQ user asks to receive or download a local file. The path may be absolute or relative to the workspace; paths outside the workspace and files over the configured size limit are rejected. Never use it for credentials or secrets.",
+      parameters: {
+        path: {
+          type: "string",
+          required: true,
+          description: "Absolute path within the configured workspace, or a path relative to that workspace."
+        }
+      },
+      output: {
+        schema: {
+          type: "object",
+          additionalProperties: false,
+          properties: {
+            name: { type: "string", required: true },
+            bytes: { type: "number", required: true }
+          }
+        },
+        render: (_args, value) => [{
+          type: "text",
+          text: `Sent ${JSON.stringify(value.name)} (${value.bytes} bytes) to the current QQ conversation.`
+        }]
+      },
+      execute: async (args, exec) => {
+        const target = this.activeReplyTargets.get(id);
+        if (target === void 0) {
+          throw new Error("qq_send_file: no active QQ turn; this tool cannot send files from another channel");
+        }
+        exec.signal.throwIfAborted();
+        const file = await resolveOutboundFile(this.config.cwd, args.path, this.config.maxOutboundFileBytes);
+        exec.signal.throwIfAborted();
+        await this.sendFile(target, file);
+        return { name: file.name, bytes: file.bytes };
+      },
+      presentCall: (args) => ({
+        card: "generic",
+        title: `Send file ${args.path}`,
+        kind: "execute",
+        rawInput: args.path,
+        locations: [{ path: args.path }]
+      })
+    }));
   }
   async collectReply(agent, events) {
     const texts = [];
@@ -271,14 +421,15 @@ var OUTBOUND_TEST_PNG = Buffer.from(
   "iVBORw0KGgoAAAANSUhEUgAAAMgAAABkCAYAAADDhn8LAAAACXBIWXMAAAPoAAAD6AG1e1JrAAACn0lEQVR4nO3XsZFCQRDEUDIhxA28g1gS4JwrCmQ8QwmoR/vh8Ty74MAN7K2DBzHicAP704FABCKQIxBH4CG4/3HgC+JwPB5HII7AQ3B9QRyBh+B81oGfWKIS1RGII/AQXF8QR+AhOH5iOQIPwf2WA/9BHJsH5wjEEXgIri+II/AQHD+xHIGH4PoP4gg8BOf3DvxJD4yAZR0IJDAClnUgkMAIWNaBQAIjYFkHAgmMgGUdCCQwApZ1IJDACFjWgUACI2BZBwIJjIBlHQgkMAKWdSCQwAhY1oFAAiNgWQcCCYyAZR0IJDAClnUgkMAIWNaBQAIjYFkHAgmMgGUdCCQwApZ1IJDACFjWgUACI2BZBwIJjIBlHQgkMAKWdSCQwAhY1oFAAiNgWQcCCYyAZR0IJDAClnUgkMAIWNaBQAIjYFkHAgmMgGUdCCQwApZ1IJDACFjWgUACI2BZBwIJjIBlHQgkMAKWdSCQwAhY1oFAAiNgWQcCCYyAZR0IJDAClnUgkMAIWNaBQAIjYFkHAgmMgGUdCCQwApZ1IJDACFjWgUACI2BZBwIJjIBlHQgkMAKWdSCQwAhY1oFAAiNgWQcCCYyAZR0IJDAClnUgkMAIWNaBQAIjYFkHAgmMgGUdCCQwApZ1IJDACFjWgUACI2BZBwIJjIBlHQgkMAKWdSCQwAhY1oFAAiNgWQcCCYyAZR0IJDAClnUgkMAIWNaBQAIjYFkHAgmMgGUdCCQwAroOBBIYAcs6EEhgBCzrQCCBEbCsA4EERsCyDgQSGAHLOhBIYAQs60AggRGwrAOBBEbAsg4EEhgByzoQSGAELOtAIIERsKwDgQRGwLIOBBIYAcs6EEhgBCzrQCCBEbCsA4EERsCyDgQSGAHLOhBIYAQs6+AFcF3qQZOWm4IAAAAASUVORK5CYII=",
   "base64"
 );
+var OUTBOUND_TEST_FILE = Buffer.from("DeepSeek Harness QQBot file upload test\n", "utf8");
 var QQHarnessBridge = class {
   constructor(ctx, config, botFactory = (options) => new QQBot(options)) {
     this.ctx = ctx;
     this.config = config;
     this.botFactory = botFactory;
-    if (!isAbsolute(config.cwd)) throw new Error(`qqbot-channel: cwd must be absolute, got ${JSON.stringify(config.cwd)}`);
+    if (!isAbsolute2(config.cwd)) throw new Error(`qqbot-channel: cwd must be absolute, got ${JSON.stringify(config.cwd)}`);
     this.log = ctx.logger("deepseek-harness-qqbot");
-    this.conversations = new ConversationManager(ctx, config);
+    this.conversations = new ConversationManager(ctx, config, (target, file) => this.sendLocalFile(target, file));
     this.seen = new SeenMessageIds(config.maxSeenMessageIds);
   }
   ctx;
@@ -318,7 +469,13 @@ var QQHarnessBridge = class {
         ignoreOtherMentions: this.config.ignoreOtherMentions
       })
     );
-    bot.on("message", async (_middlewareContext, message) => this.handleMessage(message));
+    bot.on("message", async (_middlewareContext, message) => {
+      try {
+        await this.handleMessage(message);
+      } catch (error) {
+        if (!this.stopping) this.log.error("Unhandled QQ message %s failure: %s", message.messageId, String(error));
+      }
+    });
     return bot;
   }
   /** Load persisted ids, authenticate, and wait for QQ Gateway readiness. */
@@ -386,6 +543,7 @@ var QQHarnessBridge = class {
         "DeepSeek Harness QQBot",
         "/bot-ping \u2014 \u68C0\u67E5\u8FDE\u901A\u6027",
         "/bot-image-test \u2014 \u53D1\u9001\u4E00\u5F20\u84DD\u8272\u56FE\u7247\uFF0C\u68C0\u67E5\u56FE\u7247\u51FA\u7AD9\u94FE\u8DEF",
+        "/bot-file-test \u2014 \u53D1\u9001\u4E00\u4E2A\u6587\u672C\u9644\u4EF6\uFF0C\u68C0\u67E5\u6587\u4EF6\u51FA\u7AD9\u94FE\u8DEF",
         "/bot-status \u2014 \u67E5\u770B\u5F53\u524D\u4F1A\u8BDD\u72B6\u6001",
         "/bot-cancel \u2014 \u53D6\u6D88\u5F53\u524D\u751F\u6210",
         "\u5176\u4ED6\u6D88\u606F\u4F1A\u4EA4\u7ED9\u5F53\u524D Harness \u9ED8\u8BA4\u6A21\u578B\u5904\u7406\u3002"
@@ -399,6 +557,20 @@ var QQHarnessBridge = class {
       } catch (error) {
         this.log.error("QQ outbound image self-test failed: %s", String(error));
         await this.sendText(message.replyTarget, "\u56FE\u7247\u53D1\u9001\u6D4B\u8BD5\u5931\u8D25\uFF0C\u8BF7\u67E5\u770B Harness \u65E5\u5FD7\u3002");
+      }
+      return;
+    }
+    if (command === "/bot-file-test") {
+      try {
+        await this.requireBot().sendFile(
+          message.replyTarget,
+          { buffer: OUTBOUND_TEST_FILE },
+          { fileName: "qqbot-file-test.txt" }
+        );
+        await this.sendText(message.replyTarget, "\u6587\u672C\u6D4B\u8BD5\u9644\u4EF6\u53D1\u9001\u6210\u529F\u3002");
+      } catch (error) {
+        this.log.error("QQ outbound file self-test failed: %s", String(error));
+        await this.sendText(message.replyTarget, "\u6587\u4EF6\u53D1\u9001\u6D4B\u8BD5\u5931\u8D25\uFF0C\u8BF7\u67E5\u770B Harness \u65E5\u5FD7\u3002");
       }
       return;
     }
@@ -435,7 +607,7 @@ var QQHarnessBridge = class {
         return;
       } catch (error) {
         lastError = error;
-        if (attempt < this.config.sendRetries) await new Promise((resolve) => setTimeout(resolve, 250 * (attempt + 1)));
+        if (attempt < this.config.sendRetries) await new Promise((resolve2) => setTimeout(resolve2, 250 * (attempt + 1)));
       }
     }
     throw lastError;
@@ -452,10 +624,13 @@ var QQHarnessBridge = class {
         return;
       } catch (error) {
         lastError = error;
-        if (attempt < this.config.sendRetries) await new Promise((resolve) => setTimeout(resolve, 250 * (attempt + 1)));
+        if (attempt < this.config.sendRetries) await new Promise((resolve2) => setTimeout(resolve2, 250 * (attempt + 1)));
       }
     }
     throw lastError;
+  }
+  async sendLocalFile(target, file) {
+    await this.requireBot().sendFile(target, { localPath: file.path }, { fileName: file.name });
   }
   requireBot() {
     if (this.bot === void 0) throw new Error("qqbot-channel: bot has not started");
@@ -465,12 +640,15 @@ var QQHarnessBridge = class {
 
 // src/config.ts
 import z from "@deepseek-ai/schemastery";
+import { getMaxUploadSize, MediaFileType } from "@tencent-connect/qqbot-nodejs";
+var QQ_FILE_MAX_BYTES = getMaxUploadSize(MediaFileType.FILE);
 var Config = z.object({
   appId: z.string().required(),
   appSecretRef: z.string().default("QQBOT_APP_SECRET"),
   accountId: z.string().default("default"),
   cwd: z.string().required(),
-  markdownSupport: z.boolean().default(false),
+  agentPreset: z.string(),
+  markdownSupport: z.boolean().default(true),
   c2cPolicy: z.union(["open", "allowlist", "disabled"]).default("open"),
   c2cAllowFrom: z.array(z.string()).default([]),
   groupPolicy: z.union(["open", "allowlist", "disabled"]).default("open"),
@@ -486,14 +664,23 @@ var Config = z.object({
   sendRetries: z.number().step(1).min(0).max(5).default(2),
   maxReplyChars: z.number().step(1).min(100).max(2e4).default(3500),
   maxSeenMessageIds: z.number().step(1).min(100).max(1e5).default(5e3),
+  maxOutboundFileBytes: z.number().step(1).min(1).max(QQ_FILE_MAX_BYTES).default(QQ_FILE_MAX_BYTES),
   systemPrompt: z.string().default(
-    "You are replying through QQ. Keep replies clear and suitable for chat. Do not reveal credentials or internal system data. When a request needs an interactive approval that QQ cannot provide, explain what approval is needed instead of waiting indefinitely."
+    "You are replying through QQ. Keep replies clear and suitable for chat. When the QQ user asks to receive an existing workspace file, use qq_send_file instead of claiming that file attachments are unavailable or pasting the whole file. Do not reveal credentials or internal system data. When a request needs an interactive approval that QQ cannot provide, explain what approval is needed instead of waiting indefinitely."
   )
 });
 
 // src/index.ts
 var name = "deepseek-harness-qqbot";
-var inject = ["agentDefaultModel", "agents", "attachments", "credentials", "llm", "sessionPersistence"];
+var inject = [
+  "agentDefaultModel",
+  "agentPresets",
+  "agents",
+  "attachments",
+  "credentials",
+  "llm",
+  "sessionPersistence"
+];
 async function apply(ctx, config) {
   const bridge = new QQHarnessBridge(ctx, config);
   await ctx.effect(async function* () {

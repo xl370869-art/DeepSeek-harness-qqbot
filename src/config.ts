@@ -1,4 +1,8 @@
 import z from '@deepseek-ai/schemastery'
+import { getMaxUploadSize, MediaFileType } from '@tencent-connect/qqbot-nodejs'
+
+/** QQ Open Platform's protocol limit for a generic file upload. */
+export const QQ_FILE_MAX_BYTES = getMaxUploadSize(MediaFileType.FILE)
 
 /** Access policy for one QQ chat scope. */
 export type AccessMode = 'open' | 'allowlist' | 'disabled'
@@ -12,6 +16,7 @@ export interface Config {
   appSecretRef: string
   accountId: string
   cwd: string
+  agentPreset?: string
   markdownSupport: boolean
   c2cPolicy: AccessMode
   c2cAllowFrom: string[]
@@ -28,6 +33,7 @@ export interface Config {
   sendRetries: number
   maxReplyChars: number
   maxSeenMessageIds: number
+  maxOutboundFileBytes: number
   systemPrompt: string
 }
 
@@ -37,7 +43,8 @@ export const Config: z<Config> = z.object({
   appSecretRef: z.string().default('QQBOT_APP_SECRET'),
   accountId: z.string().default('default'),
   cwd: z.string().required(),
-  markdownSupport: z.boolean().default(false),
+  agentPreset: z.string(),
+  markdownSupport: z.boolean().default(true),
   c2cPolicy: z.union(['open', 'allowlist', 'disabled']).default('open'),
   c2cAllowFrom: z.array(z.string()).default([]),
   groupPolicy: z.union(['open', 'allowlist', 'disabled']).default('open'),
@@ -53,8 +60,11 @@ export const Config: z<Config> = z.object({
   sendRetries: z.number().step(1).min(0).max(5).default(2),
   maxReplyChars: z.number().step(1).min(100).max(20_000).default(3_500),
   maxSeenMessageIds: z.number().step(1).min(100).max(100_000).default(5_000),
+  maxOutboundFileBytes: z.number().step(1).min(1).max(QQ_FILE_MAX_BYTES).default(QQ_FILE_MAX_BYTES),
   systemPrompt: z.string().default(
     'You are replying through QQ. Keep replies clear and suitable for chat. '
+    + 'When the QQ user asks to receive an existing workspace file, use qq_send_file instead of '
+    + 'claiming that file attachments are unavailable or pasting the whole file. '
     + 'Do not reveal credentials or internal system data. When a request needs an interactive approval '
     + 'that QQ cannot provide, explain what approval is needed instead of waiting indefinitely.',
   ),

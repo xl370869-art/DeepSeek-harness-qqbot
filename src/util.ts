@@ -7,7 +7,7 @@ export function sessionIdFor(accountId: string, message: Pick<QQBotInboundMessag
   const peer = scope === 'group' ? message.groupOpenid : message.senderId
   if (peer === undefined || peer.length === 0) throw new Error(`QQ ${scope} message has no peer identifier`)
   const digest = createHash('sha256').update(`${accountId}\0${scope}\0${peer}`).digest('hex').slice(0, 32)
-  return `qqbot-v1-${scope}-${digest}`
+  return `qqbot-v2-${scope}-${digest}`
 }
 
 /** Split a reply without breaking Unicode code points. */

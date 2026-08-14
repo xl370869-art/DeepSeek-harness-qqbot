@@ -11,12 +11,15 @@ import {
 } from '@tencent-connect/qqbot-nodejs'
 import type { Config } from './config.js'
 import { ConversationManager } from './conversations.js'
+import type { OutboundFile } from './outbound-file.js'
 import { SeenMessageIds, splitReply, withTimeout } from './util.js'
 
 const OUTBOUND_TEST_PNG = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAMgAAABkCAYAAADDhn8LAAAACXBIWXMAAAPoAAAD6AG1e1JrAAACn0lEQVR4nO3XsZFCQRDEUDIhxA28g1gS4JwrCmQ8QwmoR/vh8Ty74MAN7K2DBzHicAP704FABCKQIxBH4CG4/3HgC+JwPB5HII7AQ3B9QRyBh+B81oGfWKIS1RGII/AQXF8QR+AhOH5iOQIPwf2WA/9BHJsH5wjEEXgIri+II/AQHD+xHIGH4PoP4gg8BOf3DvxJD4yAZR0IJDAClnUgkMAIWNaBQAIjYFkHAgmMgGUdCCQwApZ1IJDACFjWgUACI2BZBwIJjIBlHQgkMAKWdSCQwAhY1oFAAiNgWQcCCYyAZR0IJDAClnUgkMAIWNaBQAIjYFkHAgmMgGUdCCQwApZ1IJDACFjWgUACI2BZBwIJjIBlHQgkMAKWdSCQwAhY1oFAAiNgWQcCCYyAZR0IJDAClnUgkMAIWNaBQAIjYFkHAgmMgGUdCCQwApZ1IJDACFjWgUACI2BZBwIJjIBlHQgkMAKWdSCQwAhY1oFAAiNgWQcCCYyAZR0IJDAClnUgkMAIWNaBQAIjYFkHAgmMgGUdCCQwApZ1IJDACFjWgUACI2BZBwIJjIBlHQgkMAKWdSCQwAhY1oFAAiNgWQcCCYyAZR0IJDAClnUgkMAIWNaBQAIjYFkHAgmMgGUdCCQwApZ1IJDACFjWgUACI2BZBwIJjIBlHQgkMAKWdSCQwAhY1oFAAiNgWQcCCYyAZR0IJDAClnUgkMAIWNaBQAIjYFkHAgmMgGUdCCQwAroOBBIYAcs6EEhgBCzrQCCBEbCsA4EERsCyDgQSGAHLOhBIYAQs60AggRGwrAOBBEbAsg4EEhgByzoQSGAELOtAIIERsKwDgQRGwLIOBBIYAcs6EEhgBCzrQCCBEbCsA4EERsCyDgQSGAHLOhBIYAQs6+AFcF3qQZOWm4IAAAAASUVORK5CYII=',
   'base64',
 )
+
+const OUTBOUND_TEST_FILE = Buffer.from('DeepSeek Harness QQBot file upload test\n', 'utf8')
 
 interface QQBotPort {
   readonly appId: string
@@ -29,6 +32,11 @@ interface QQBotPort {
   sendText(target: ReplyTarget, content: string): Promise<unknown>
   sendTyping(target: ReplyTarget, durationSec?: number): Promise<unknown>
   sendImage(target: ReplyTarget, source: { buffer: Buffer }, options?: { content?: string }): Promise<unknown>
+  sendFile(
+    target: ReplyTarget,
+    source: { buffer?: Buffer; localPath?: string },
+    options?: { content?: string; fileName?: string },
+  ): Promise<unknown>
 }
 
 export type QQBotFactory = (options: ConstructorParameters<typeof QQBot>[0]) => QQBotPort
@@ -50,7 +58,7 @@ export class QQHarnessBridge {
   ) {
     if (!isAbsolute(config.cwd)) throw new Error(`qqbot-channel: cwd must be absolute, got ${JSON.stringify(config.cwd)}`)
     this.log = ctx.logger('deepseek-harness-qqbot')
-    this.conversations = new ConversationManager(ctx, config)
+    this.conversations = new ConversationManager(ctx, config, (target, file) => this.sendLocalFile(target, file))
     this.seen = new SeenMessageIds(config.maxSeenMessageIds)
   }
 
@@ -81,7 +89,13 @@ export class QQHarnessBridge {
         ignoreOtherMentions: this.config.ignoreOtherMentions,
       }),
     )
-    bot.on('message', async (_middlewareContext, message) => this.handleMessage(message))
+    bot.on('message', async (_middlewareContext, message) => {
+      try {
+        await this.handleMessage(message)
+      } catch (error) {
+        if (!this.stopping) this.log.error('Unhandled QQ message %s failure: %s', message.messageId, String(error))
+      }
+    })
     return bot
   }
 
@@ -153,6 +167,7 @@ export class QQHarnessBridge {
         'DeepSeek Harness QQBot',
         '/bot-ping — 检查连通性',
         '/bot-image-test — 发送一张蓝色图片，检查图片出站链路',
+        '/bot-file-test — 发送一个文本附件，检查文件出站链路',
         '/bot-status — 查看当前会话状态',
         '/bot-cancel — 取消当前生成',
         '其他消息会交给当前 Harness 默认模型处理。',
@@ -166,6 +181,20 @@ export class QQHarnessBridge {
       } catch (error) {
         this.log.error('QQ outbound image self-test failed: %s', String(error))
         await this.sendText(message.replyTarget, '图片发送测试失败，请查看 Harness 日志。')
+      }
+      return
+    }
+    if (command === '/bot-file-test') {
+      try {
+        await this.requireBot().sendFile(
+          message.replyTarget,
+          { buffer: OUTBOUND_TEST_FILE },
+          { fileName: 'qqbot-file-test.txt' },
+        )
+        await this.sendText(message.replyTarget, '文本测试附件发送成功。')
+      } catch (error) {
+        this.log.error('QQ outbound file self-test failed: %s', String(error))
+        await this.sendText(message.replyTarget, '文件发送测试失败，请查看 Harness 日志。')
       }
       return
     }
@@ -226,6 +255,10 @@ export class QQHarnessBridge {
       }
     }
     throw lastError
+  }
+
+  private async sendLocalFile(target: ReplyTarget, file: OutboundFile): Promise<void> {
+    await this.requireBot().sendFile(target, { localPath: file.path }, { fileName: file.name })
   }
 
   private requireBot(): QQBotPort {

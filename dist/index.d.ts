@@ -13,6 +13,7 @@ interface Config {
     appSecretRef: string;
     accountId: string;
     cwd: string;
+    agentPreset?: string;
     markdownSupport: boolean;
     c2cPolicy: AccessMode;
     c2cAllowFrom: string[];
@@ -29,6 +30,7 @@ interface Config {
     sendRetries: number;
     maxReplyChars: number;
     maxSeenMessageIds: number;
+    maxOutboundFileBytes: number;
     systemPrompt: string;
 }
 /** Runtime-validated plugin configuration. */
@@ -48,6 +50,13 @@ interface QQBotPort {
         buffer: Buffer;
     }, options?: {
         content?: string;
+    }): Promise<unknown>;
+    sendFile(target: ReplyTarget, source: {
+        buffer?: Buffer;
+        localPath?: string;
+    }, options?: {
+        content?: string;
+        fileName?: string;
     }): Promise<unknown>;
 }
 type QQBotFactory = (options: ConstructorParameters<typeof QQBot>[0]) => QQBotPort;
@@ -72,6 +81,7 @@ declare class QQHarnessBridge {
     private handleMessage;
     private sendText;
     private sendImage;
+    private sendLocalFile;
     private requireBot;
 }
 

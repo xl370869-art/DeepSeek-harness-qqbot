@@ -10,11 +10,13 @@ An out-of-tree [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harnes
 - C2C and group text messages
 - Inbound PNG, JPEG, WebP, and GIF images as durable Harness attachments
 - Automatic text-only fallback when the selected model does not accept image input
-- Outbound assistant text and images
+- Outbound assistant text, images, and local workspace files
+- QQ Markdown replies, enabled by default
 - One persistent Harness session per C2C or group conversation
+- Harness agent-preset composition for the same tools, prompts, and skills as Web sessions
 - Per-conversation ordering, duplicate suppression, send retries, and bounded timeouts
 - Open, allowlist, or disabled access policies for C2C and group traffic
-- `/bot-ping`, `/bot-image-test`, `/bot-help`, `/bot-status`, and `/bot-cancel`
+- `/bot-ping`, `/bot-image-test`, `/bot-file-test`, `/bot-help`, `/bot-status`, and `/bot-cancel`
 - Secrets resolved through the Harness credential service instead of plugin configuration
 
 ## Requirements
@@ -59,14 +61,25 @@ Override the plugin row in `~/.dsh/profiles/web/cordis.patch.yml` to change acce
     appId: !!js process.env.QQBOT_APP_ID
     appSecretRef: QQBOT_APP_SECRET
     cwd: !!js process.env.DSH_QQBOT_CWD ?? process.cwd()
+    agentPreset: standard
     c2cPolicy: allowlist
     c2cAllowFrom: [your-user-openid]
     groupPolicy: open
     requireMentionInGroup: true
     imageInputMode: auto
+    markdownSupport: true
+    maxOutboundFileBytes: 104857600
 ```
 
 `imageInputMode` defaults to `auto`: image-capable models receive the durable image block, while text-only models receive a metadata notice and temporary source URL instead of failing the turn. Use `always` only for a route known to accept images, or `never` to force the text fallback.
+
+`markdownSupport` defaults to `true`, matching Tencent's official QQBot channel plugin. It makes the QQ SDK send assistant text as `msg_type=2` so headings, lists, links, emphasis, tables, and code blocks can render in QQ. Set it to `false` only when the bot has not been granted QQ Markdown permission; the QQ API otherwise rejects Markdown messages.
+
+`agentPreset` defaults to the Harness deployment's selected default (normally `standard`). The preset is recorded in the session header and mounted again on resume so QQ conversations receive the same tool, prompt, and skill composition as Web-created sessions. Sessions created by versions without preset composition use the `qqbot-v1-` namespace; this version starts corrected conversations under `qqbot-v2-` and leaves the old history untouched.
+
+The scoped `qq_send_file` tool lets the agent send a file when the current QQ user asks to receive or download it. Relative paths resolve from `cwd`; absolute paths must also remain inside `cwd`. The plugin resolves symlinks, accepts only regular files, and rejects files larger than `maxOutboundFileBytes`. The default and QQ protocol maximum are 104,857,600 bytes (100 MiB).
+
+The file tool is active only while the plugin processes the current QQ message, so continuing the persisted session from Web cannot send a file to the previous QQ target. If Web already has the same persisted session live, the QQ bridge borrows that agent, waits for its current activity to finish, and never tries to resume a second writer. Use `allowlist` access for every workspace that contains non-public data: an allowed QQ user also has access to the tools supplied by the selected agent preset.
 
 ## Verify
 
@@ -79,6 +92,8 @@ pong — DeepSeek Harness QQBot 已连接。
 Then send ordinary text or an image. The message is appended to the conversation's durable Harness session and the selected default model's response is sent back to QQ.
 
 Send `/bot-image-test` to exercise the official QQ image-upload and outbound-image APIs without depending on model-generated media. The bot should send a blue PNG followed by a success message.
+
+Send `/bot-file-test` to exercise the official QQ file-upload API without invoking a model. The bot should send `qqbot-file-test.txt` followed by a success message. Then ask the agent to send an existing workspace file, such as `Send README.md as a file`; the session should contain a `qq_send_file` call and QQ should receive the attachment.
 
 ## Development
 

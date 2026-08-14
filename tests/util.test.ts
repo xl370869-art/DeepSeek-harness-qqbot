@@ -6,7 +6,7 @@ describe('sessionIdFor', () => {
     const message = { kind: 'c2c' as const, senderId: 'secret-openid' }
     const first = sessionIdFor('default', message)
     expect(sessionIdFor('default', message)).toBe(first)
-    expect(first).toMatch(/^qqbot-v1-c2c-[0-9a-f]{32}$/)
+    expect(first).toMatch(/^qqbot-v2-c2c-[0-9a-f]{32}$/)
     expect(first).not.toContain('secret-openid')
     expect(sessionIdFor('other', message)).not.toBe(first)
   })

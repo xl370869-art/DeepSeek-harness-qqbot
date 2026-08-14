@@ -5,7 +5,15 @@ import { QQHarnessBridge } from './bridge.js'
 import { Config, type Config as QQBotConfig } from './config.js'
 
 export const name = 'deepseek-harness-qqbot'
-export const inject = ['agentDefaultModel', 'agents', 'attachments', 'credentials', 'llm', 'sessionPersistence']
+export const inject = [
+  'agentDefaultModel',
+  'agentPresets',
+  'agents',
+  'attachments',
+  'credentials',
+  'llm',
+  'sessionPersistence',
+]
 export { Config }
 export type { QQBotConfig as ConfigType }
 export { QQHarnessBridge }

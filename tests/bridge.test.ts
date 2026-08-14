@@ -7,7 +7,7 @@ const config: Config = {
   appSecretRef: 'QQBOT_APP_SECRET',
   accountId: 'default',
   cwd: '/tmp/qqbot-test',
-  markdownSupport: false,
+  markdownSupport: true,
   c2cPolicy: 'open',
   c2cAllowFrom: [],
   groupPolicy: 'open',
@@ -23,6 +23,7 @@ const config: Config = {
   sendRetries: 0,
   maxReplyChars: 3_500,
   maxSeenMessageIds: 100,
+  maxOutboundFileBytes: 100 * 1024 * 1024,
   systemPrompt: 'QQ test instructions',
 }
 
@@ -30,6 +31,7 @@ class FakeBot {
   readonly appId = 'test-app'
   readonly sent: string[] = []
   readonly sentImages: Buffer[] = []
+  readonly sentFiles: Array<{ source: { buffer?: Buffer; localPath?: string }; fileName?: string }> = []
   private readonly handlers = new Map<string, Array<(...args: never[]) => unknown>>()
   private finish: (() => void) | undefined
 
@@ -54,6 +56,14 @@ class FakeBot {
   sendTyping(): Promise<void> { return Promise.resolve() }
   async sendImage(_target: unknown, source: { buffer: Buffer }): Promise<void> {
     this.sentImages.push(source.buffer)
+  }
+
+  async sendFile(
+    _target: unknown,
+    source: { buffer?: Buffer; localPath?: string },
+    options?: { fileName?: string },
+  ): Promise<void> {
+    this.sentFiles.push({ source, ...options?.fileName === undefined ? {} : { fileName: options.fileName } })
   }
 
   async sendText(_target: unknown, text: string): Promise<void> {
@@ -96,13 +106,21 @@ function contextWithAgentReply(): never {
     }),
     whenIdle: vi.fn(async () => undefined),
   }
+  const mount = vi.fn(async () => ({ id: 'standard' }))
   return {
     logger: vi.fn(() => logger),
     credentials: { resolve: vi.fn(async () => ({ value: 'resolved-secret', source: 'test' })) },
     sessionPersistence: { list: vi.fn(async () => []) },
     agentDefaultModel: { currentSelection: vi.fn(() => ({ provider: 'deepseek', model: 'deepseek-chat' })) },
+    agentPresets: { defaultId: 'standard', mount },
     llm: { resolveModelInfo: vi.fn(async () => ({ inputModalities: ['text'] })) },
-    agents: { create: vi.fn(async () => ({ agent, dispose: vi.fn(async () => undefined) })), get: vi.fn() },
+    agents: {
+      create: vi.fn(async (options: { setup?: (ctx: never) => Promise<void> }) => {
+        await options.setup?.({ tools: { register: vi.fn(() => vi.fn()) } } as never)
+        return { agent, dispose: vi.fn(async () => undefined) }
+      }),
+      get: vi.fn(),
+    },
     attachments: {
       imageLimits: { maxImagesPerMessage: 4, maxMessageImageBytes: 10_000, maxImageBytes: 10_000 },
       readImage: vi.fn(async () => ({ ref, data: new Uint8Array([1, 2, 3]) })),
@@ -113,8 +131,9 @@ function contextWithAgentReply(): never {
 describe('QQHarnessBridge', () => {
   it('resolves the secret, reaches Gateway readiness, and replies to a live command', async () => {
     const bot = new FakeBot()
-    const factory = vi.fn((options: { appSecret: string }) => {
+    const factory = vi.fn((options: { appSecret: string, markdownSupport: boolean }) => {
       expect(options.appSecret).toBe('resolved-secret')
+      expect(options.markdownSupport).toBe(true)
       return bot as never
     })
     const bridge = new QQHarnessBridge(context('resolved-secret'), config, factory as never)
@@ -176,6 +195,27 @@ describe('QQHarnessBridge', () => {
     expect(bot.sentImages).toHaveLength(1)
     expect(bot.sentImages[0]?.subarray(0, 8)).toEqual(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))
     expect(bot.sent).toEqual(['蓝色测试图片发送成功。'])
+    await bridge.stop()
+  })
+
+  it('sends a real text attachment through the file self-test command', async () => {
+    const bot = new FakeBot()
+    const bridge = new QQHarnessBridge(context('resolved-secret'), config, () => bot as never)
+    await bridge.start()
+
+    await bot.message({
+      messageId: 'm4',
+      kind: 'c2c',
+      senderId: 'u1',
+      content: '/bot-file-test',
+      replyTarget: { scope: 'c2c', openid: 'u1', msgId: 'm4' },
+    })
+
+    expect(bot.sentFiles).toEqual([{
+      source: { buffer: Buffer.from('DeepSeek Harness QQBot file upload test\n', 'utf8') },
+      fileName: 'qqbot-file-test.txt',
+    }])
+    expect(bot.sent).toEqual(['文本测试附件发送成功。'])
     await bridge.stop()
   })
 })

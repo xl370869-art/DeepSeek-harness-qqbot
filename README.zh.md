@@ -10,11 +10,13 @@
 - 支持 QQ 私聊和群聊文本收发
 - 接收 PNG、JPEG、WebP、GIF 图片并保存为 Harness 持久附件
 - 当前模型不支持图片输入时自动降级为文本元数据，不让整轮失败
-- 发送 agent 生成的文本和图片
+- 发送 agent 生成的文本、图片和工作目录内的本地文件
+- 默认以 QQ Markdown 格式发送回复
 - 每个私聊或群聊对应一个独立、可恢复的 Harness 会话
+- 挂载 Harness agent preset，使 QQ 会话与网页会话使用相同的工具、提示词和技能组合
 - 同会话消息串行处理、消息排重、发送重试和超时保护
 - 私聊/群聊可分别配置开放、白名单或禁用
-- 内置 `/bot-ping`、`/bot-image-test`、`/bot-help`、`/bot-status`、`/bot-cancel`
+- 内置 `/bot-ping`、`/bot-image-test`、`/bot-file-test`、`/bot-help`、`/bot-status`、`/bot-cancel`
 - Secret 通过 Harness 凭据服务解析，不进入插件配置
 
 ## 环境要求
@@ -61,14 +63,25 @@ pnpm dsh --profile web
     appId: !!js process.env.QQBOT_APP_ID
     appSecretRef: QQBOT_APP_SECRET
     cwd: !!js process.env.DSH_QQBOT_CWD ?? process.cwd()
+    agentPreset: standard
     c2cPolicy: allowlist
     c2cAllowFrom: [你的用户-openid]
     groupPolicy: open
     requireMentionInGroup: true
     imageInputMode: auto
+    markdownSupport: true
+    maxOutboundFileBytes: 104857600
 ```
 
 `imageInputMode` 默认为 `auto`：支持视觉的模型会收到持久图片块；纯文本模型会收到图片元数据和临时来源 URL，避免整轮失败。只有确认模型支持图片时才使用 `always`；使用 `never` 可强制文本降级。
+
+`markdownSupport` 默认为 `true`，与腾讯官方 QQBot 通道插件保持一致。开启后，QQ SDK 会把 agent 文本作为 `msg_type=2` 发送，使标题、列表、链接、强调、表格和代码块可在 QQ 中渲染。只有机器人尚未获得 QQ Markdown 权限时才设置为 `false`，否则 QQ API 会拒绝 Markdown 消息。
+
+`agentPreset` 默认使用当前 Harness 部署选择的默认 preset（通常是 `standard`）。插件会把 preset 写入会话头，并在恢复时重新挂载，使 QQ 会话获得与网页新建会话相同的工具、提示词和技能组合。旧版本创建的会话使用 `qqbot-v1-` 命名空间；修复后会在 `qqbot-v2-` 下新建正确组合的会话，旧历史保留不动。
+
+当前 QQ 用户要求接收或下载文件时，agent 可以调用会话范围内的 `qq_send_file` 工具。相对路径从 `cwd` 解析，绝对路径也必须位于 `cwd` 内。插件会先解析符号链接，只接受普通文件，并拒绝超过 `maxOutboundFileBytes` 的文件；默认值也是 QQ 协议上限 104,857,600 字节（100 MiB）。
+
+文件工具只在插件处理当前 QQ 消息期间生效；从网页继续同一个持久会话时，不能向上一次 QQ 目标发送文件。如果网页已经打开同一个持久会话，QQ bridge 会借用该 agent、等待当前活动结束，不会尝试恢复第二个写入者。只要工作目录含有非公开数据，就应使用 `allowlist` 访问策略，因为白名单内的 QQ 用户也能使用所选 agent preset 提供的其他工具。
 
 ## 验证
 
@@ -81,6 +94,8 @@ pong — DeepSeek Harness QQBot 已连接。
 然后发送普通文本或图片。插件会把消息追加到对应的 Harness 持久会话，并把当前默认模型的回复发回 QQ。
 
 发送 `/bot-image-test` 可以直接验证 QQ 官方图片上传和图片出站接口，不依赖模型生成图片。机器人应先发送一张蓝色 PNG，再回复发送成功。
+
+发送 `/bot-file-test` 可以在不调用模型的情况下验证 QQ 官方文件上传接口。机器人应先发送 `qqbot-file-test.txt`，再回复发送成功。随后可以要求 agent 发送工作目录中已有的文件，例如“把 README.md 作为文件发给我”；对应会话中应出现 `qq_send_file` 调用，QQ 应收到附件。
 
 ## 开发
 
