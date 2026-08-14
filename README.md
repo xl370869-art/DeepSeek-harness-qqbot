@@ -28,7 +28,7 @@ An out-of-tree [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harnes
 ## Requirements
 
 - Node.js 22.19 or later
-- pnpm 11
+- pnpm 10.33.4
 - DeepSeek Harness 0.1.0-rc.6 or later
 - A QQ Bot AppID and AppSecret with C2C and/or group message events enabled; Inline Keyboard permission is required for QQ approval buttons
 

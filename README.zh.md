@@ -28,7 +28,7 @@
 ## 环境要求
 
 - Node.js 22.19 或更高版本
-- pnpm 11
+- pnpm 10.33.4
 - DeepSeek Harness 0.1.0-rc.6 或更高版本
 - 已开启私聊和/或群聊消息事件的 QQ 机器人 AppID、AppSecret；QQ 批准按钮还需要 Inline Keyboard 权限
 
