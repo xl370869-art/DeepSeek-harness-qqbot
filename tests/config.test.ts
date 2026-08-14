@@ -2,6 +2,12 @@ import { describe, expect, it } from 'vitest'
 import { Config, QQ_FILE_MAX_BYTES, type Config as QQBotConfig } from '../src/config.js'
 
 describe('Config', () => {
+  it('accepts an installation that has not configured an AppID yet', () => {
+    const config = Config({ cwd: '/tmp/qqbot-test' } as QQBotConfig)
+
+    expect(config.appId).toBe('')
+  })
+
   it('enables QQ Markdown messages by default', () => {
     const config = Config({ appId: 'test-app', cwd: '/tmp/qqbot-test' } as QQBotConfig)
 

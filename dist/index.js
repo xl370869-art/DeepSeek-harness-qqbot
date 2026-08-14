@@ -671,7 +671,7 @@ var QQHarnessBridge = class {
       markdownSupport: this.config.markdownSupport,
       tokenPrefetch: "sync",
       logger: sdkLogger,
-      userAgent: "DeepSeek-Harness-QQBot/0.1.1"
+      userAgent: "DeepSeek-Harness-QQBot/0.1.2"
     });
     bot.use(
       accessPolicy({
@@ -700,14 +700,27 @@ var QQHarnessBridge = class {
     });
     return bot;
   }
-  /** Load persisted ids, authenticate, and wait for QQ Gateway readiness. */
+  /** Stay dormant without credentials, or authenticate and wait for QQ Gateway readiness. */
   async start() {
-    await this.conversations.initialize();
-    const resolved = await this.ctx.credentials.resolve(credentialRef(this.config.appSecretRef));
-    if (resolved === void 0) {
-      throw new Error(`qqbot-channel: credential ${JSON.stringify(this.config.appSecretRef)} is not configured`);
+    if (!this.config.appId.trim()) {
+      this.log.info("QQ channel is inactive: configure appId or QQBOT_APP_ID to enable it");
+      return;
     }
-    const bot = this.createBot(resolved.value);
+    if (!this.config.appSecretRef.trim()) {
+      this.log.warn("QQ channel is inactive: appSecretRef is empty");
+      return;
+    }
+    const resolved = await this.ctx.credentials.resolve(credentialRef(this.config.appSecretRef));
+    const secret = resolved?.value.trim();
+    if (!secret) {
+      this.log.warn(
+        "QQ channel is inactive: credential %s is not configured",
+        JSON.stringify(this.config.appSecretRef)
+      );
+      return;
+    }
+    await this.conversations.initialize();
+    const bot = this.createBot(secret);
     this.bot = bot;
     const ready = Promise.withResolvers();
     let readySettled = false;
@@ -898,7 +911,7 @@ import z from "@deepseek-ai/schemastery";
 import { getMaxUploadSize, MediaFileType } from "@tencent-connect/qqbot-nodejs";
 var QQ_FILE_MAX_BYTES = getMaxUploadSize(MediaFileType.FILE);
 var Config = z.object({
-  appId: z.string().required(),
+  appId: z.string().default(""),
   appSecretRef: z.string().default("QQBOT_APP_SECRET"),
   accountId: z.string().default("default"),
   cwd: z.string().required(),

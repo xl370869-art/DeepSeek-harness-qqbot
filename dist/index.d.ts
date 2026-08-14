@@ -79,7 +79,7 @@ declare class QQHarnessBridge {
     private stopping;
     constructor(ctx: Context, config: Config, botFactory?: QQBotFactory);
     private createBot;
-    /** Load persisted ids, authenticate, and wait for QQ Gateway readiness. */
+    /** Stay dormant without credentials, or authenticate and wait for QQ Gateway readiness. */
     start(): Promise<void>;
     /** Stop ingress and drain owned conversations. */
     stop(): Promise<void>;

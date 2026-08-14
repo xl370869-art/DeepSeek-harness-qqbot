@@ -96,7 +96,7 @@ export class QQHarnessBridge {
       markdownSupport: this.config.markdownSupport,
       tokenPrefetch: 'sync',
       logger: sdkLogger,
-      userAgent: 'DeepSeek-Harness-QQBot/0.1.1',
+      userAgent: 'DeepSeek-Harness-QQBot/0.1.2',
     })
     bot.use(
       accessPolicy({
@@ -126,14 +126,27 @@ export class QQHarnessBridge {
     return bot
   }
 
-  /** Load persisted ids, authenticate, and wait for QQ Gateway readiness. */
+  /** Stay dormant without credentials, or authenticate and wait for QQ Gateway readiness. */
   async start(): Promise<void> {
-    await this.conversations.initialize()
-    const resolved = await this.ctx.credentials.resolve(credentialRef(this.config.appSecretRef))
-    if (resolved === undefined) {
-      throw new Error(`qqbot-channel: credential ${JSON.stringify(this.config.appSecretRef)} is not configured`)
+    if (!this.config.appId.trim()) {
+      this.log.info('QQ channel is inactive: configure appId or QQBOT_APP_ID to enable it')
+      return
     }
-    const bot = this.createBot(resolved.value)
+    if (!this.config.appSecretRef.trim()) {
+      this.log.warn('QQ channel is inactive: appSecretRef is empty')
+      return
+    }
+    const resolved = await this.ctx.credentials.resolve(credentialRef(this.config.appSecretRef))
+    const secret = resolved?.value.trim()
+    if (!secret) {
+      this.log.warn(
+        'QQ channel is inactive: credential %s is not configured',
+        JSON.stringify(this.config.appSecretRef),
+      )
+      return
+    }
+    await this.conversations.initialize()
+    const bot = this.createBot(secret)
     this.bot = bot
     const ready = Promise.withResolvers<void>()
     let readySettled = false

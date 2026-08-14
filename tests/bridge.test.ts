@@ -235,11 +235,20 @@ describe('QQHarnessBridge', () => {
     await bridge.stop()
   })
 
-  it('fails before constructing the SDK client when the credential is absent', async () => {
+  it('stays inactive before constructing the SDK client when the credential is absent', async () => {
     const factory = vi.fn()
     const bridge = new QQHarnessBridge(context(undefined), config, factory as never)
-    await expect(bridge.start()).rejects.toThrow('QQBOT_APP_SECRET')
+    await expect(bridge.start()).resolves.toBeUndefined()
     expect(factory).not.toHaveBeenCalled()
+    await bridge.stop()
+  })
+
+  it('stays inactive without constructing the SDK client when the AppID is absent', async () => {
+    const factory = vi.fn()
+    const bridge = new QQHarnessBridge(context('resolved-secret'), { ...config, appId: '' }, factory as never)
+    await expect(bridge.start()).resolves.toBeUndefined()
+    expect(factory).not.toHaveBeenCalled()
+    await bridge.stop()
   })
 
   it('runs an ordinary message through a Harness agent and sends text plus image output', async () => {

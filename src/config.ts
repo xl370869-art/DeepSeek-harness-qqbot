@@ -40,7 +40,7 @@ export interface Config {
 
 /** Runtime-validated plugin configuration. */
 export const Config: z<Config> = z.object({
-  appId: z.string().required(),
+  appId: z.string().default(''),
   appSecretRef: z.string().default('QQBOT_APP_SECRET'),
   accountId: z.string().default('default'),
   cwd: z.string().required(),
