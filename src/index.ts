@@ -21,13 +21,30 @@ export type { QQBotConfig as ConfigType }
 export { QQHarnessBridge }
 export { sessionIdFor, splitReply, SeenMessageIds } from './util.js'
 
-/** Mount the QQ Gateway and tie its teardown to the Cordis plugin lifecycle. */
-export async function apply(ctx: Context, config: QQBotConfig): Promise<void> {
-  const bridge = new QQHarnessBridge(ctx, config)
-  await ctx.effect(async function* () {
-    yield async () => bridge.stop()
-    await bridge.start()
+interface QQBridgeLifecycle {
+  start(): Promise<void>
+  stop(): Promise<void>
+}
+
+/** Mount the QQ Gateway in the background and tie its teardown to the Cordis plugin lifecycle. */
+export function mountBridge(ctx: Context, bridge: QQBridgeLifecycle): void {
+  const log = ctx.logger('deepseek-harness-qqbot')
+  ctx.effect(() => {
+    const startup = Promise.resolve().then(() => bridge.start()).catch(async (error: unknown) => {
+      await Promise.allSettled([bridge.stop()])
+      log.warn('QQ channel remains offline: %s. Harness startup is unaffected.', String(error))
+    })
+    return async () => {
+      await startup
+      await bridge.stop()
+    }
   }, 'deepseek-harness-qqbot.gateway')
+}
+
+/** Create and mount the QQ Gateway without awaiting external authentication. */
+export function apply(ctx: Context, config: QQBotConfig): void {
+  const bridge = new QQHarnessBridge(ctx, config)
+  mountBridge(ctx, bridge)
 }
 
 export default { name, inject, Config, apply }

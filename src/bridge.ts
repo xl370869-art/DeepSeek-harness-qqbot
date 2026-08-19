@@ -96,7 +96,7 @@ export class QQHarnessBridge {
       markdownSupport: this.config.markdownSupport,
       tokenPrefetch: 'sync',
       logger: sdkLogger,
-      userAgent: 'DeepSeek-Harness-QQBot/0.1.3',
+      userAgent: 'DeepSeek-Harness-QQBot/0.1.4',
     })
     bot.use(
       accessPolicy({

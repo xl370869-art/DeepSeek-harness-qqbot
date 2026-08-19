@@ -671,7 +671,7 @@ var QQHarnessBridge = class {
       markdownSupport: this.config.markdownSupport,
       tokenPrefetch: "sync",
       logger: sdkLogger,
-      userAgent: "DeepSeek-Harness-QQBot/0.1.3"
+      userAgent: "DeepSeek-Harness-QQBot/0.1.4"
     });
     bot.use(
       accessPolicy({
@@ -952,12 +952,22 @@ var inject = [
   "sessionPersistence",
   "systemPrompt"
 ];
-async function apply(ctx, config) {
-  const bridge = new QQHarnessBridge(ctx, config);
-  await ctx.effect(async function* () {
-    yield async () => bridge.stop();
-    await bridge.start();
+function mountBridge(ctx, bridge) {
+  const log = ctx.logger("deepseek-harness-qqbot");
+  ctx.effect(() => {
+    const startup = Promise.resolve().then(() => bridge.start()).catch(async (error) => {
+      await Promise.allSettled([bridge.stop()]);
+      log.warn("QQ channel remains offline: %s. Harness startup is unaffected.", String(error));
+    });
+    return async () => {
+      await startup;
+      await bridge.stop();
+    };
   }, "deepseek-harness-qqbot.gateway");
+}
+function apply(ctx, config) {
+  const bridge = new QQHarnessBridge(ctx, config);
+  mountBridge(ctx, bridge);
 }
 var index_default = { name, inject, Config, apply };
 export {
@@ -967,6 +977,7 @@ export {
   apply,
   index_default as default,
   inject,
+  mountBridge,
   name,
   sessionIdFor,
   splitReply

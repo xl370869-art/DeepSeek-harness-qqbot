@@ -109,8 +109,14 @@ declare class SeenMessageIds {
 declare const name = "deepseek-harness-qqbot";
 declare const inject: string[];
 
-/** Mount the QQ Gateway and tie its teardown to the Cordis plugin lifecycle. */
-declare function apply(ctx: Context, config: Config): Promise<void>;
+interface QQBridgeLifecycle {
+    start(): Promise<void>;
+    stop(): Promise<void>;
+}
+/** Mount the QQ Gateway in the background and tie its teardown to the Cordis plugin lifecycle. */
+declare function mountBridge(ctx: Context, bridge: QQBridgeLifecycle): void;
+/** Create and mount the QQ Gateway without awaiting external authentication. */
+declare function apply(ctx: Context, config: Config): void;
 declare const _default: {
     name: string;
     inject: string[];
@@ -118,4 +124,4 @@ declare const _default: {
     apply: typeof apply;
 };
 
-export { Config, Config as ConfigType, QQHarnessBridge, SeenMessageIds, apply, _default as default, inject, name, sessionIdFor, splitReply };
+export { Config, Config as ConfigType, QQHarnessBridge, SeenMessageIds, apply, _default as default, inject, mountBridge, name, sessionIdFor, splitReply };
