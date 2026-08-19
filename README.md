@@ -15,6 +15,7 @@ An out-of-tree [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harnes
 - A QQ-turn-scoped `qq_send_file` tool with workspace containment and file-size checks
 - QQ Markdown replies, enabled by default
 - One persistent Harness session per C2C or group conversation
+- `/new` and `/reset` retain old history and switch to a fresh durable session; other Harness slash commands go directly to the command runtime
 - Harness agent-preset composition for the same tools, prompts, and skills as Web sessions
 - Safe reuse of a live session already opened by Web, without a second session writer
 - Proactive, requester-bound QQ approval prompts with one-shot Allow and Reject buttons
@@ -86,6 +87,8 @@ Override the plugin row in `~/.dsh/profiles/web/cordis.patch.yml` to change acce
 
 `agentPreset` defaults to the Harness deployment's selected default (normally `standard`). The preset is recorded in the session header and mounted again on resume so QQ conversations receive the same tool, prompt, and skill composition as Web-created sessions. Sessions created by versions without preset composition use the `qqbot-v1-` namespace; this version starts corrected conversations under `qqbot-v2-` and leaves the old history untouched.
 
+`/new` and `/reset` are handled by the QQ plugin: active generation is cancelled and settled before a fresh durable session with an incrementing suffix is created, while the old session remains available. A restart selects the latest generation. Every other slash input is passed verbatim to `ctx.commands.execute(agent, line, signal)`, so commands such as `/compact`, `/goal`, `/plan`, `/permission`, and `/feedback` execute whenever the current preset registers them and never become model input. Unknown or syntactically invalid slash input returns the effective command list instead of entering chat history. A command that requests tool approval still uses requester-bound QQ approval buttons.
+
 During a QQ-triggered turn, an operation that requires Harness approval produces a proactive QQ message with **Allow once** and **Reject** buttons. Only the QQ user who initiated that turn can decide it, including in groups. The grant covers only that exact operation; Harness does not provide a persistent “always allow” outcome. The QQ-scoped instructions require each later tool call to start with the standing sandbox and permit `sandbox_permissions` only on the exact retry of an operation that the sandbox just denied. Unanswered prompts reject after `approvalTimeoutMs`, which defaults to 120,000 milliseconds. A prompt-send failure delegates to another composed approval channel such as Web, while Web-triggered turns continue to use Web directly.
 
 The scoped `qq_send_file` tool lets the agent send a file when the current QQ user asks to receive or download it. Relative paths resolve from `cwd`; absolute paths must also remain inside `cwd`. The plugin resolves symlinks, accepts only regular files, and rejects files larger than `maxOutboundFileBytes`. The default and QQ protocol maximum are 104,857,600 bytes (100 MiB).
@@ -101,6 +104,8 @@ pong — DeepSeek Harness QQBot 已连接。
 ```
 
 Then send ordinary text or an image. The message is appended to the conversation's durable Harness session and the selected default model's response is sent back to QQ.
+
+Send `/new` and confirm that the bot reports a fresh conversation; a later question must not retain the old context. Then send registered commands such as `/goal`, `/plan`, or `/compact`. QQ must render the Harness command result directly and must not show a model explanation that the command is unavailable. `/not-a-command` should return the effective command list without creating a model turn.
 
 Send `/bot-image-test` to exercise the official QQ image-upload and outbound-image APIs without depending on model-generated media. The bot should send a blue PNG followed by a success message.
 

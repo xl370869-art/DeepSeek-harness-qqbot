@@ -104,7 +104,10 @@ function context(secret: string | undefined): never {
   } as never
 }
 
-function contextWithAgentReply(): never {
+function contextWithAgentReply(commands = {
+  execute: vi.fn(async () => ({ commandId: 'cmd-default', result: { kind: 'success' as const, text: 'command reply' } })),
+  list: vi.fn(() => []),
+}): never {
   const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() }
   const events: unknown[] = []
   const ref = { attachmentId: 'sha256:reply', mediaType: 'image/png', bytes: 3, width: 1, height: 1 }
@@ -141,6 +144,7 @@ function contextWithAgentReply(): never {
       }),
       get: vi.fn(),
     },
+    commands,
     attachments: {
       imageLimits: { maxImagesPerMessage: 4, maxMessageImageBytes: 10_000, maxImageBytes: 10_000 },
       readImage: vi.fn(async () => ({ ref, data: new Uint8Array([1, 2, 3]) })),
@@ -268,6 +272,68 @@ describe('QQHarnessBridge', () => {
 
     expect(bot.sent).toEqual(['model reply'])
     expect(bot.sentImages).toEqual([Buffer.from([1, 2, 3])])
+    await bridge.stop()
+  })
+
+  it('routes Harness slash commands directly without sending them to the model', async () => {
+    const bot = new FakeBot()
+    const commands = {
+      execute: vi.fn(async () => ({
+        commandId: 'cmd-goal',
+        result: { kind: 'success' as const, text: 'Goal status: active' },
+      })),
+      list: vi.fn(() => [{ name: 'goal' }]),
+    }
+    const bridge = new QQHarnessBridge(contextWithAgentReply(commands), config, () => bot as never)
+    await bridge.start()
+
+    await bot.message({
+      messageId: 'command-message',
+      kind: 'c2c',
+      senderId: 'u1',
+      content: '/goal status',
+      attachments: [],
+      replyTarget: { scope: 'c2c', openid: 'u1', msgId: 'command-message' },
+    })
+
+    expect(commands.execute).toHaveBeenCalledWith(expect.anything(), '/goal status', expect.any(AbortSignal))
+    expect(bot.sent).toEqual(['Goal status: active'])
+    expect(bot.sentImages).toEqual([])
+    await bridge.stop()
+  })
+
+  it('handles /new as a local session rotation instead of model input', async () => {
+    const bot = new FakeBot()
+    const commands = {
+      execute: vi.fn(),
+      list: vi.fn(() => []),
+    }
+    const ctx = contextWithAgentReply(commands) as unknown as {
+      agents: { create: ReturnType<typeof vi.fn> }
+    }
+    const bridge = new QQHarnessBridge(ctx as never, config, () => bot as never)
+    await bridge.start()
+
+    await bot.message({
+      messageId: 'before-new',
+      kind: 'c2c',
+      senderId: 'u1',
+      content: 'remember this',
+      attachments: [],
+      replyTarget: { scope: 'c2c', openid: 'u1', msgId: 'before-new' },
+    })
+    await bot.message({
+      messageId: 'new-command',
+      kind: 'c2c',
+      senderId: 'u1',
+      content: '/new',
+      attachments: [],
+      replyTarget: { scope: 'c2c', openid: 'u1', msgId: 'new-command' },
+    })
+
+    expect(ctx.agents.create).toHaveBeenCalledTimes(2)
+    expect(commands.execute).not.toHaveBeenCalled()
+    expect(bot.sent.at(-1)).toBe('已新建会话。接下来的消息将从空白上下文开始，原会话记录仍然保留。')
     await bridge.stop()
   })
 

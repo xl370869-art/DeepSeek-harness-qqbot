@@ -11,6 +11,7 @@ export const inject = [
   'agents',
   'approval',
   'attachments',
+  'commands',
   'credentials',
   'llm',
   'sessionPersistence',

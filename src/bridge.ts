@@ -96,7 +96,7 @@ export class QQHarnessBridge {
       markdownSupport: this.config.markdownSupport,
       tokenPrefetch: 'sync',
       logger: sdkLogger,
-      userAgent: 'DeepSeek-Harness-QQBot/0.1.4',
+      userAgent: 'DeepSeek-Harness-QQBot/0.1.5',
     })
     bot.use(
       accessPolicy({
@@ -211,7 +211,9 @@ export class QQHarnessBridge {
         '/bot-file-test — 发送一个文本附件，检查文件出站链路',
         '/bot-status — 查看当前会话状态',
         '/bot-cancel — 取消当前生成',
-        '其他消息会交给当前 Harness 默认模型处理。',
+        '/new 或 /reset — 保留旧记录并开始空白会话',
+        '其他 Harness 斜杠命令会直接执行，不会发送给模型。',
+        '普通消息会交给当前 Harness 默认模型处理。',
       ].join('\n'))
       return
     }
@@ -253,7 +255,13 @@ export class QQHarnessBridge {
       void this.requireBot().sendTyping(message.replyTarget, 60).catch(() => undefined)
     }
     try {
-      const reply = await this.conversations.process(message)
+      const line = message.content.trim()
+      const name = line.split(/\s+/u, 1)[0]?.toLowerCase()
+      const reply = name === '/new' || name === '/reset'
+        ? await this.conversations.startNew(message)
+        : line.startsWith('/')
+          ? await this.conversations.executeCommand(message, line)
+          : await this.conversations.process(message)
       for (const chunk of splitReply(reply.text, this.config.maxReplyChars)) {
         await this.sendText(message.replyTarget, chunk)
       }

@@ -388,27 +388,51 @@ var ConversationManager = class {
   bindings = /* @__PURE__ */ new Map();
   creations = /* @__PURE__ */ new Map();
   queues = /* @__PURE__ */ new Map();
+  rotations = /* @__PURE__ */ new Map();
+  activeIds = /* @__PURE__ */ new Map();
   activeTurns = /* @__PURE__ */ new Map();
   persistedIds = /* @__PURE__ */ new Set();
   /** Snapshot persisted identities once before accepting traffic. */
   async initialize() {
     const headers = await this.ctx.sessionPersistence.list();
     this.persistedIds = new Set(headers.map((header) => String(header.id)));
+    this.activeIds.clear();
   }
   /** Process one inbound message after all earlier messages in the same QQ conversation. */
   process(message) {
-    const id = sessionIdFor(this.config.accountId, message);
-    const previous = this.queues.get(id) ?? Promise.resolve();
-    const current = previous.catch(() => void 0).then(() => this.processNow(id, message));
-    const tracked = current.finally(() => {
-      if (this.queues.get(id) === tracked) this.queues.delete(id);
+    const baseId = sessionIdFor(this.config.accountId, message);
+    const rotation = this.rotations.get(baseId) ?? Promise.resolve();
+    return rotation.catch(() => void 0).then(() => {
+      const id = this.activeIdFor(baseId);
+      return this.enqueue(id, () => this.processNow(id, message));
     });
-    this.queues.set(id, tracked);
-    return current;
+  }
+  /** Execute one registered Harness slash command without sending it to the model. */
+  executeCommand(message, line) {
+    const baseId = sessionIdFor(this.config.accountId, message);
+    const rotation = this.rotations.get(baseId) ?? Promise.resolve();
+    return rotation.catch(() => void 0).then(() => {
+      const id = this.activeIdFor(baseId);
+      return this.enqueue(id, () => this.executeCommandNow(id, message, line));
+    });
+  }
+  /** Rotate one QQ conversation to a fresh persistent Agent session. */
+  startNew(message) {
+    const baseId = sessionIdFor(this.config.accountId, message);
+    const previous = this.rotations.get(baseId) ?? Promise.resolve();
+    const current = previous.catch(() => void 0).then(() => this.rotateConversation(baseId));
+    const tracked = current.then(() => void 0, () => void 0).finally(() => {
+      if (this.rotations.get(baseId) === tracked) this.rotations.delete(baseId);
+    });
+    this.rotations.set(baseId, tracked);
+    return current.then(() => ({
+      text: "\u5DF2\u65B0\u5EFA\u4F1A\u8BDD\u3002\u63A5\u4E0B\u6765\u7684\u6D88\u606F\u5C06\u4ECE\u7A7A\u767D\u4E0A\u4E0B\u6587\u5F00\u59CB\uFF0C\u539F\u4F1A\u8BDD\u8BB0\u5F55\u4ECD\u7136\u4FDD\u7559\u3002",
+      images: []
+    }));
   }
   /** Cancel active work for one QQ conversation. */
   cancel(message) {
-    const id = sessionIdFor(this.config.accountId, message);
+    const id = this.activeIdFor(sessionIdFor(this.config.accountId, message));
     const agent = this.bindings.get(id)?.agent ?? this.ctx.agents.get(SessionId(id));
     if (agent === void 0 || agent.status === "idle") return false;
     agent.cancel({ kind: "user" });
@@ -416,6 +440,7 @@ var ConversationManager = class {
   }
   /** Dispose every bridge-owned Agent after queued message work settles. */
   async dispose() {
+    await Promise.allSettled(this.rotations.values());
     await Promise.allSettled(this.queues.values());
     await Promise.allSettled([...this.bindings.values()].map((binding) => binding.release()));
     this.bindings.clear();
@@ -435,6 +460,111 @@ var ConversationManager = class {
     } finally {
       this.activeTurns.delete(id);
     }
+  }
+  async executeCommandNow(id, message, line) {
+    const binding = await this.getOrCreate(id);
+    const agent = binding.agent;
+    await withTimeout(agent.whenIdle(), this.config.responseTimeoutMs, "DeepSeek Harness command availability");
+    const start = agent.session.events.length;
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      controller.abort(new Error(`DeepSeek Harness command timed out after ${this.config.responseTimeoutMs}ms`));
+    }, this.config.responseTimeoutMs);
+    this.activeTurns.set(id, { target: message.replyTarget, senderId: message.senderId });
+    try {
+      const execution = await this.commands().execute(agent, line, controller.signal);
+      if (execution === void 0) {
+        const available = /* @__PURE__ */ new Set([
+          "/new",
+          "/reset",
+          ...this.commands().list(agent).map((command) => `/${command.name}`)
+        ]);
+        return {
+          text: `\u672A\u77E5\u659C\u6760\u547D\u4EE4\uFF1A${line.split(/\s+/u, 1)[0] ?? line}
+\u53EF\u7528\u547D\u4EE4\uFF1A${[...available].join("\u3001")}\u3002\u53D1\u9001 /bot-help \u67E5\u770B\u673A\u5668\u4EBA\u547D\u4EE4\u3002`,
+          images: []
+        };
+      }
+      clearTimeout(timer);
+      try {
+        await withTimeout(agent.whenIdle(), this.config.responseTimeoutMs, "DeepSeek Harness command response");
+      } catch (error) {
+        agent.cancel({ kind: "user" });
+        throw error;
+      }
+      const generated = await this.collectGeneratedReply(agent, agent.session.events.slice(start));
+      const resultText = execution.result.kind === "error" ? `\u547D\u4EE4\u6267\u884C\u5931\u8D25\uFF1A${execution.result.text}` : execution.result.text?.trim() || `\u547D\u4EE4 ${line.split(/\s+/u, 1)[0] ?? line} \u5DF2\u6267\u884C\u3002`;
+      return generated === void 0 ? { text: resultText, images: [] } : {
+        text: [resultText, generated.text].filter(Boolean).join("\n\n"),
+        images: generated.images
+      };
+    } finally {
+      clearTimeout(timer);
+      this.activeTurns.delete(id);
+    }
+  }
+  async rotateConversation(baseId) {
+    const currentId = this.activeIdFor(baseId);
+    const agent = this.bindings.get(currentId)?.agent ?? this.ctx.agents.get(SessionId(currentId));
+    if (agent !== void 0 && agent.status !== "idle") agent.cancel({ kind: "user" });
+    const queued = this.queues.get(currentId);
+    if (queued !== void 0) await queued;
+    if (agent !== void 0) {
+      await withTimeout(agent.whenIdle(), this.config.responseTimeoutMs, "DeepSeek Harness session reset");
+    }
+    const binding = this.bindings.get(currentId);
+    if (binding !== void 0) {
+      this.bindings.delete(currentId);
+      await binding.release();
+    }
+    const nextId = this.nextSessionId(baseId);
+    this.activeIds.set(baseId, nextId);
+    try {
+      await this.getOrCreate(nextId);
+    } catch (error) {
+      this.activeIds.set(baseId, currentId);
+      throw error;
+    }
+  }
+  activeIdFor(baseId) {
+    const cached = this.activeIds.get(baseId);
+    if (cached !== void 0) return cached;
+    let active = baseId;
+    let generation = 0;
+    for (const id of this.persistedIds) {
+      const candidate = this.sessionGeneration(baseId, id);
+      if (candidate === void 0 || candidate <= generation) continue;
+      generation = candidate;
+      active = id;
+    }
+    this.activeIds.set(baseId, active);
+    return active;
+  }
+  nextSessionId(baseId) {
+    let generation = this.sessionGeneration(baseId, this.activeIdFor(baseId)) ?? 0;
+    for (const id of this.persistedIds) {
+      generation = Math.max(generation, this.sessionGeneration(baseId, id) ?? 0);
+    }
+    return `${baseId}-new-${generation + 1}`;
+  }
+  sessionGeneration(baseId, id) {
+    if (id === baseId) return 0;
+    const prefix = `${baseId}-new-`;
+    if (!id.startsWith(prefix)) return void 0;
+    const generation = Number(id.slice(prefix.length));
+    return Number.isSafeInteger(generation) && generation > 0 ? generation : void 0;
+  }
+  enqueue(id, operation) {
+    const previous = this.queues.get(id) ?? Promise.resolve();
+    const current = previous.catch(() => void 0).then(operation);
+    const tracked = current.then(() => void 0, () => void 0).finally(() => {
+      if (this.queues.get(id) === tracked) this.queues.delete(id);
+    });
+    this.queues.set(id, tracked);
+    return current;
+  }
+  commands() {
+    return this.ctx.commands;
   }
   async includeImages(agent) {
     if (this.config.imageInputMode === "always") return true;
@@ -589,6 +719,26 @@ var ConversationManager = class {
       })
     }));
   }
+  async collectGeneratedReply(agent, events) {
+    const texts = [];
+    const images = [];
+    for (const event of events) {
+      if (event.type !== "assistant/message") continue;
+      for (const block of event.data.message.content) {
+        if (block.type === "text" && block.text.trim()) texts.push(block.text.trim());
+        if (block.type === "image") {
+          const stored = await this.ctx.attachments.readImage(block.attachment);
+          images.push({
+            data: stored.data,
+            mediaType: stored.ref.mediaType,
+            ...stored.ref.name === void 0 ? {} : { name: stored.ref.name }
+          });
+        }
+      }
+    }
+    if (texts.length === 0 && images.length === 0) return void 0;
+    return { text: texts.join("\n\n"), images };
+  }
   async collectReply(agent, events) {
     const texts = [];
     const images = [];
@@ -671,7 +821,7 @@ var QQHarnessBridge = class {
       markdownSupport: this.config.markdownSupport,
       tokenPrefetch: "sync",
       logger: sdkLogger,
-      userAgent: "DeepSeek-Harness-QQBot/0.1.4"
+      userAgent: "DeepSeek-Harness-QQBot/0.1.5"
     });
     bot.use(
       accessPolicy({
@@ -782,7 +932,9 @@ var QQHarnessBridge = class {
         "/bot-file-test \u2014 \u53D1\u9001\u4E00\u4E2A\u6587\u672C\u9644\u4EF6\uFF0C\u68C0\u67E5\u6587\u4EF6\u51FA\u7AD9\u94FE\u8DEF",
         "/bot-status \u2014 \u67E5\u770B\u5F53\u524D\u4F1A\u8BDD\u72B6\u6001",
         "/bot-cancel \u2014 \u53D6\u6D88\u5F53\u524D\u751F\u6210",
-        "\u5176\u4ED6\u6D88\u606F\u4F1A\u4EA4\u7ED9\u5F53\u524D Harness \u9ED8\u8BA4\u6A21\u578B\u5904\u7406\u3002"
+        "/new \u6216 /reset \u2014 \u4FDD\u7559\u65E7\u8BB0\u5F55\u5E76\u5F00\u59CB\u7A7A\u767D\u4F1A\u8BDD",
+        "\u5176\u4ED6 Harness \u659C\u6760\u547D\u4EE4\u4F1A\u76F4\u63A5\u6267\u884C\uFF0C\u4E0D\u4F1A\u53D1\u9001\u7ED9\u6A21\u578B\u3002",
+        "\u666E\u901A\u6D88\u606F\u4F1A\u4EA4\u7ED9\u5F53\u524D Harness \u9ED8\u8BA4\u6A21\u578B\u5904\u7406\u3002"
       ].join("\n"));
       return;
     }
@@ -823,7 +975,9 @@ var QQHarnessBridge = class {
       void this.requireBot().sendTyping(message.replyTarget, 60).catch(() => void 0);
     }
     try {
-      const reply = await this.conversations.process(message);
+      const line = message.content.trim();
+      const name2 = line.split(/\s+/u, 1)[0]?.toLowerCase();
+      const reply = name2 === "/new" || name2 === "/reset" ? await this.conversations.startNew(message) : line.startsWith("/") ? await this.conversations.executeCommand(message, line) : await this.conversations.process(message);
       for (const chunk of splitReply(reply.text, this.config.maxReplyChars)) {
         await this.sendText(message.replyTarget, chunk);
       }
@@ -947,6 +1101,7 @@ var inject = [
   "agents",
   "approval",
   "attachments",
+  "commands",
   "credentials",
   "llm",
   "sessionPersistence",
