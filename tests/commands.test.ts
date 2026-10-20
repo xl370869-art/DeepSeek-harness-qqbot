@@ -33,7 +33,7 @@ function commandExecution(text: string): CommandExecution {
 
 function harness(options: {
   persistedIds?: string[]
-  execute?: (agent: Agent, line: string, signal: AbortSignal) => Promise<CommandExecution | undefined>
+  execute?: (agent: Agent, line: string, attachments: readonly never[], signal: AbortSignal) => Promise<CommandExecution | undefined>
 } = {}) {
   const live = new Map<string, Agent>()
   const agents = new Map<string, ReturnType<typeof fakeAgent>>()
@@ -65,8 +65,13 @@ function harness(options: {
     }
   }
   const ctx = {
+    sessionQuery: { observeSession: vi.fn(async (id: string) => ({
+      header: { id, agentPreset: 'standard' },
+      events: [...(agents.get(id)?.session.events ?? [])],
+      [Symbol.dispose]: vi.fn(),
+    })) },
     sessionPersistence: {
-      list: vi.fn(async () => (options.persistedIds ?? []).map((id, index) => ({ id, createdAt: index + 1 }))),
+      list: vi.fn(async () => (options.persistedIds ?? []).map((id, index) => ({ header: { id, createdAt: index + 1 } }))),
       inspect: vi.fn(async (id: string) => ({
         meta: { version: 0, id: String(id), createdAt: 1, cwd: config.cwd, agentPreset: 'standard' },
         events: [],
@@ -100,7 +105,7 @@ function fakeAgent(id: string) {
   const agent = {
     status: 'idle' as const,
     options: { provider: 'deepseek', model: 'deepseek-chat' },
-    session: { events, id },
+    session: { events, id, get seq() { return events.length } },
     cancel: vi.fn(),
     followup: vi.fn(() => {
       events.push({
@@ -116,7 +121,7 @@ function fakeAgent(id: string) {
 
 describe('QQ Harness slash commands', () => {
   it('executes registered commands with their exact input and never prompts the model', async () => {
-    const execute = vi.fn(async (_agent: Agent, line: string, signal: AbortSignal) => {
+    const execute = vi.fn(async (_agent: Agent, line: string, attachments: readonly never[], signal: AbortSignal) => {
       expect(signal.aborted).toBe(false)
       return commandExecution(`handled ${line}`)
     })
@@ -128,7 +133,7 @@ describe('QQ Harness slash commands', () => {
       images: [],
     })
 
-    expect(execute).toHaveBeenCalledWith(expect.anything(), '/goal status', expect.any(AbortSignal))
+    expect(execute).toHaveBeenCalledWith(expect.anything(), '/goal status', [], expect.any(AbortSignal))
     expect([...agents.values()][0]?.followup).not.toHaveBeenCalled()
     expect(ctx.commands.list).not.toHaveBeenCalled()
     await manager.dispose()
