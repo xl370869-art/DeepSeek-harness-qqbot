@@ -72,6 +72,7 @@ export class QQHarnessBridge {
     this.approvals = new QQApprovalManager(
       config.approvalTimeoutMs,
       (target, content, keyboard) => this.sendApproval(target, content, keyboard),
+      ctx,
     )
     this.conversations = new ConversationManager(
       ctx,

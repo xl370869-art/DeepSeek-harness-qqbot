@@ -1,3 +1,5 @@
+import type { Context } from '@deepseek-ai/cordis'
+import { readSessionEvents } from './session-read.js'
 import { randomBytes } from 'node:crypto'
 import type { ApprovalOutcome, ApprovalRequest } from '@deepseek-ai/dsh-user-approval'
 import type { InlineKeyboard, InteractionEvent, ReplyTarget } from '@tencent-connect/qqbot-nodejs'
@@ -46,6 +48,7 @@ export class QQApprovalManager {
   constructor(
     private readonly timeoutMs: number,
     private readonly send: QQApprovalSender,
+    private readonly context?: Context,
   ) {}
 
   /**
@@ -75,9 +78,16 @@ export class QQApprovalManager {
     request.signal?.addEventListener('abort', onAbort, { once: true })
 
     try {
+      const rendered = await Promise.race([
+        approvalText(request, this.timeoutMs, this.context).then(text => ({ text })),
+        decision.promise.then(outcome => ({ outcome })),
+      ])
+      if ('outcome' in rendered) return rendered.outcome
+      if (this.pending.get(token) !== pending) return await decision.promise
+      const { text } = rendered
       await this.send(
         proactiveTarget(turn.target),
-        approvalText(request, this.timeoutMs),
+        text,
         approvalKeyboard(token),
       )
     } catch (error) {
@@ -171,22 +181,22 @@ function approvalButton(
   }
 }
 
-function approvalText(request: ApprovalRequest, timeoutMs: number): string {
+async function approvalText(request: ApprovalRequest, timeoutMs: number, context?: Context): Promise<string> {
   const lines = [
     '🔐 操作需要批准',
     '',
     `工具：${request.toolName}`,
   ]
   if (request.reason?.trim()) lines.push(`原因：${truncate(request.reason.trim(), MAX_REASON_CHARS)}`)
-  const preview = callPreview(request)
+  const preview = await callPreview(request, context)
   if (preview !== undefined) lines.push(`${preview.label}：`, preview.value)
   lines.push('', `请在 ${Math.ceil(timeoutMs / 1_000)} 秒内选择。允许仅对本次操作有效。`)
   return lines.join('\n')
 }
 
-function callPreview(request: ApprovalRequest): { label: string; value: string } | undefined {
+async function callPreview(request: ApprovalRequest, context?: Context): Promise<{ label: string; value: string } | undefined> {
   if (request.callId === undefined) return undefined
-  const event = [...request.agent.session.events].reverse().find(candidate =>
+  const event = [...await readSessionEvents(context ?? request.agent.ctx, request.agent.session.id)].reverse().find(candidate =>
     candidate.type === 'tool/call' && candidate.data.callId === request.callId,
   )
   if (event?.type !== 'tool/call') return undefined

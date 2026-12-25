@@ -11,7 +11,9 @@ interface SentApproval {
 function requestOf(signal?: AbortSignal): never {
   return {
     agent: {
-      session: {
+      session: { id: 'approval-session' },
+      ctx: { sessionQuery: { observeSession: vi.fn(async () => ({
+        header: {}, [Symbol.dispose]: vi.fn(),
         events: [{
           type: 'tool/call',
           data: {
@@ -23,7 +25,7 @@ function requestOf(signal?: AbortSignal): never {
             }),
           },
         }],
-      },
+      })) } },
     },
     toolName: 'bash',
     callId: 'call-1',
@@ -65,7 +67,7 @@ describe('QQApprovalManager', () => {
       senderId: 'user-1',
     })
 
-    expect(sent).toHaveLength(1)
+    await vi.waitFor(() => expect(sent).toHaveLength(1))
     expect(sent[0]?.target).toEqual({ scope: 'c2c', targetId: 'user-1' })
     expect(sent[0]?.content).toContain('工具：bash')
     expect(sent[0]?.content).toContain('命令：\ncurl -sL https://example.test/file -o /tmp/file')
@@ -74,6 +76,7 @@ describe('QQApprovalManager', () => {
       '❌ 拒绝',
     ])
 
+    await vi.waitFor(() => expect(sent).toHaveLength(1))
     const allow = buttonData(sent[0]!, 0)
     expect(manager.handleInteraction(interaction(allow))).toBe('allowed')
     await expect(decision).resolves.toBe('allowed-once')
@@ -90,6 +93,7 @@ describe('QQApprovalManager', () => {
       target: { scope: 'group', targetId: 'group-1', msgId: 'message-2' },
       senderId: 'member-1',
     })
+    await vi.waitFor(() => expect(sent).toHaveLength(1))
     const reject = buttonData(sent[0]!, 1)
 
     expect(manager.handleInteraction(interaction(reject, {
@@ -145,6 +149,33 @@ describe('QQApprovalManager', () => {
       target: { scope: 'c2c', targetId: 'user-1' },
       senderId: 'user-1',
     })).rejects.toThrow('active-message quota')
+    manager.dispose()
+  })
+})
+
+
+describe('approval preview cancellation', () => {
+  it('returns cancellation without waiting for a slow query and never sends stale buttons', async () => {
+    const controller = new AbortController()
+    const query = Promise.withResolvers<unknown>()
+    const release = vi.fn()
+    const send = vi.fn(async () => undefined)
+    const manager = new QQApprovalManager(120_000, send)
+    const request = {
+      agent: {
+        session: { id: 'slow-query' },
+        ctx: { sessionQuery: { observeSession: () => query.promise } },
+      },
+      toolName: 'bash', callId: 'slow-call', signal: controller.signal,
+    }
+    const pending = manager.request(request as never, {
+      target: { scope: 'c2c', targetId: 'user-1' }, senderId: 'user-1',
+    })
+    controller.abort()
+    await expect(pending).resolves.toBe('cancelled')
+    query.resolve({ header: {}, events: [], [Symbol.dispose]: release })
+    await vi.waitFor(() => expect(release).toHaveBeenCalledOnce())
+    expect(send).not.toHaveBeenCalled()
     manager.dispose()
   })
 })

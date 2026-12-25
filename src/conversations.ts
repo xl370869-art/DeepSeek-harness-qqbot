@@ -1,7 +1,8 @@
+import { inspectSession, readSessionEvents } from './session-read.js'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent, AgentHandle } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-agent-default-model'
-import { resolveSessionPreset } from '@deepseek-ai/dsh-agent-presets'
+import { resolveSessionPreset } from './session-preset.js'
 import type { CommandExecution } from '@deepseek-ai/dsh-commands'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { SessionId, type SessionEvent } from '@deepseek-ai/dsh-session'
@@ -39,7 +40,7 @@ interface ConversationAgentBinding {
 
 interface CommandRuntimePort {
   list(agent: Agent): ReadonlyArray<{ name: string }>
-  execute(agent: Agent, line: string, signal: AbortSignal): Promise<CommandExecution | undefined>
+  execute(agent: Agent, line: string, attachments: readonly never[], signal: AbortSignal): Promise<CommandExecution | undefined>
 }
 
 /** Owns deterministic QQ conversation agents and their persisted resume lifecycle. */
@@ -62,7 +63,7 @@ export class ConversationManager {
   /** Snapshot persisted identities once before accepting traffic. */
   async initialize(): Promise<void> {
     const headers = await this.ctx.sessionPersistence.list()
-    this.persistedIds = new Set(headers.map(header => String(header.id)))
+    this.persistedIds = new Set(headers.map(header => String(header.header.id)))
     this.activeIds.clear()
   }
 
@@ -124,12 +125,12 @@ export class ConversationManager {
     const agent = binding.agent
     const content = await inboundContent(this.ctx, this.config, message, await this.includeImages(agent))
     await withTimeout(agent.whenIdle(), this.config.responseTimeoutMs, 'DeepSeek Harness conversation availability')
-    const start = agent.session.events.length
+    const start = agent.session.seq
     this.activeTurns.set(id, { target: message.replyTarget, senderId: message.senderId })
     try {
       agent.followup(createUserMessage({ content, source: { kind: 'user' } }))
       await withTimeout(agent.whenIdle(), this.config.responseTimeoutMs, 'DeepSeek Harness response')
-      return await this.collectReply(agent, agent.session.events.slice(start))
+      return await this.collectReply(agent, (await readSessionEvents(this.ctx, agent.session.id)).slice(start))
     } finally {
       this.activeTurns.delete(id)
     }
@@ -143,14 +144,14 @@ export class ConversationManager {
     const binding = await this.getOrCreate(id)
     const agent = binding.agent
     await withTimeout(agent.whenIdle(), this.config.responseTimeoutMs, 'DeepSeek Harness command availability')
-    const start = agent.session.events.length
+    const start = agent.session.seq
     const controller = new AbortController()
     const timer = setTimeout(() => {
       controller.abort(new Error(`DeepSeek Harness command timed out after ${this.config.responseTimeoutMs}ms`))
     }, this.config.responseTimeoutMs)
     this.activeTurns.set(id, { target: message.replyTarget, senderId: message.senderId })
     try {
-      const execution = await this.commands().execute(agent, line, controller.signal)
+      const execution = await this.commands().execute(agent, line, [], controller.signal)
       if (execution === undefined) {
         const available = new Set([
           '/new',
@@ -169,7 +170,7 @@ export class ConversationManager {
         agent.cancel({ kind: 'user' })
         throw error
       }
-      const generated = await this.collectGeneratedReply(agent, agent.session.events.slice(start))
+      const generated = await this.collectGeneratedReply(agent, (await readSessionEvents(this.ctx, agent.session.id)).slice(start))
       const resultText = execution.result.kind === 'error'
         ? `命令执行失败：${execution.result.text}`
         : execution.result.text?.trim() || `命令 ${line.split(/\s+/u, 1)[0] ?? line} 已执行。`
@@ -291,7 +292,7 @@ export class ConversationManager {
     const current = this.ctx.agentDefaultModel.currentSelection()
     const agentOptions = { provider: current.provider, model: current.model }
     if (this.persistedIds.has(id)) {
-      const inspected = await this.ctx.sessionPersistence.inspect(sessionId)
+      const inspected = await inspectSession(this.ctx, sessionId)
       const agentPreset = resolveSessionPreset({
         header: inspected.meta,
         events: inspected.events,

@@ -7,18 +7,33 @@ import {
   QQBot
 } from "@tencent-connect/qqbot-nodejs";
 
+// src/session-read.ts
+async function inspectSession(ctx, id) {
+  const observation = await ctx.sessionQuery.observeSession(id, { projectionMode: "none" });
+  try {
+    return { meta: observation.header, events: [...observation.events] };
+  } finally {
+    observation[Symbol.dispose]();
+  }
+}
+async function readSessionEvents(ctx, id) {
+  return (await inspectSession(ctx, id)).events;
+}
+
 // src/approval.ts
 import { randomBytes } from "crypto";
 var BUTTON_PREFIX = "dsh-approval";
 var MAX_REASON_CHARS = 600;
 var MAX_PREVIEW_CHARS = 1e3;
 var QQApprovalManager = class {
-  constructor(timeoutMs, send) {
+  constructor(timeoutMs, send, context) {
     this.timeoutMs = timeoutMs;
     this.send = send;
+    this.context = context;
   }
   timeoutMs;
   send;
+  context;
   pending = /* @__PURE__ */ new Map();
   disposed = false;
   /**
@@ -50,9 +65,16 @@ var QQApprovalManager = class {
     this.pending.set(token, pending);
     request.signal?.addEventListener("abort", onAbort, { once: true });
     try {
+      const rendered = await Promise.race([
+        approvalText(request, this.timeoutMs, this.context).then((text2) => ({ text: text2 })),
+        decision.promise.then((outcome) => ({ outcome }))
+      ]);
+      if ("outcome" in rendered) return rendered.outcome;
+      if (this.pending.get(token) !== pending) return await decision.promise;
+      const { text } = rendered;
       await this.send(
         proactiveTarget(turn.target),
-        approvalText(request, this.timeoutMs),
+        text,
         approvalKeyboard(token)
       );
     } catch (error) {
@@ -130,21 +152,21 @@ function approvalButton(action, label, visitedLabel, token, style) {
     group_id: "approval"
   };
 }
-function approvalText(request, timeoutMs) {
+async function approvalText(request, timeoutMs, context) {
   const lines = [
     "\u{1F510} \u64CD\u4F5C\u9700\u8981\u6279\u51C6",
     "",
     `\u5DE5\u5177\uFF1A${request.toolName}`
   ];
   if (request.reason?.trim()) lines.push(`\u539F\u56E0\uFF1A${truncate(request.reason.trim(), MAX_REASON_CHARS)}`);
-  const preview = callPreview(request);
+  const preview = await callPreview(request, context);
   if (preview !== void 0) lines.push(`${preview.label}\uFF1A`, preview.value);
   lines.push("", `\u8BF7\u5728 ${Math.ceil(timeoutMs / 1e3)} \u79D2\u5185\u9009\u62E9\u3002\u5141\u8BB8\u4EC5\u5BF9\u672C\u6B21\u64CD\u4F5C\u6709\u6548\u3002`);
   return lines.join("\n");
 }
-function callPreview(request) {
+async function callPreview(request, context) {
   if (request.callId === void 0) return void 0;
-  const event = [...request.agent.session.events].reverse().find(
+  const event = [...await readSessionEvents(context ?? request.agent.ctx, request.agent.session.id)].reverse().find(
     (candidate) => candidate.type === "tool/call" && candidate.data.callId === request.callId
   );
   if (event?.type !== "tool/call") return void 0;
@@ -190,8 +212,16 @@ function truncate(value, maxChars) {
   return `${value.slice(0, maxChars - 1)}\u2026`;
 }
 
+// src/session-preset.ts
+function resolveSessionPreset(session) {
+  let preset = session.header.agentPreset;
+  for (const event of session.events) {
+    if (event.type === "agent-preset/selected") preset = event.data.agentPreset;
+  }
+  return preset;
+}
+
 // src/conversations.ts
-import { resolveSessionPreset } from "@deepseek-ai/dsh-agent-presets";
 import { createUserMessage } from "@deepseek-ai/dsh-llm";
 import { SessionId } from "@deepseek-ai/dsh-session";
 import { defineTool } from "@deepseek-ai/dsh-tools";
@@ -395,7 +425,7 @@ var ConversationManager = class {
   /** Snapshot persisted identities once before accepting traffic. */
   async initialize() {
     const headers = await this.ctx.sessionPersistence.list();
-    this.persistedIds = new Set(headers.map((header) => String(header.id)));
+    this.persistedIds = new Set(headers.map((header) => String(header.header.id)));
     this.activeIds.clear();
   }
   /** Process one inbound message after all earlier messages in the same QQ conversation. */
@@ -451,12 +481,12 @@ var ConversationManager = class {
     const agent = binding.agent;
     const content = await inboundContent(this.ctx, this.config, message, await this.includeImages(agent));
     await withTimeout(agent.whenIdle(), this.config.responseTimeoutMs, "DeepSeek Harness conversation availability");
-    const start = agent.session.events.length;
+    const start = agent.session.seq;
     this.activeTurns.set(id, { target: message.replyTarget, senderId: message.senderId });
     try {
       agent.followup(createUserMessage({ content, source: { kind: "user" } }));
       await withTimeout(agent.whenIdle(), this.config.responseTimeoutMs, "DeepSeek Harness response");
-      return await this.collectReply(agent, agent.session.events.slice(start));
+      return await this.collectReply(agent, (await readSessionEvents(this.ctx, agent.session.id)).slice(start));
     } finally {
       this.activeTurns.delete(id);
     }
@@ -465,14 +495,14 @@ var ConversationManager = class {
     const binding = await this.getOrCreate(id);
     const agent = binding.agent;
     await withTimeout(agent.whenIdle(), this.config.responseTimeoutMs, "DeepSeek Harness command availability");
-    const start = agent.session.events.length;
+    const start = agent.session.seq;
     const controller = new AbortController();
     const timer = setTimeout(() => {
       controller.abort(new Error(`DeepSeek Harness command timed out after ${this.config.responseTimeoutMs}ms`));
     }, this.config.responseTimeoutMs);
     this.activeTurns.set(id, { target: message.replyTarget, senderId: message.senderId });
     try {
-      const execution = await this.commands().execute(agent, line, controller.signal);
+      const execution = await this.commands().execute(agent, line, [], controller.signal);
       if (execution === void 0) {
         const available = /* @__PURE__ */ new Set([
           "/new",
@@ -492,7 +522,7 @@ var ConversationManager = class {
         agent.cancel({ kind: "user" });
         throw error;
       }
-      const generated = await this.collectGeneratedReply(agent, agent.session.events.slice(start));
+      const generated = await this.collectGeneratedReply(agent, (await readSessionEvents(this.ctx, agent.session.id)).slice(start));
       const resultText = execution.result.kind === "error" ? `\u547D\u4EE4\u6267\u884C\u5931\u8D25\uFF1A${execution.result.text}` : execution.result.text?.trim() || `\u547D\u4EE4 ${line.split(/\s+/u, 1)[0] ?? line} \u5DF2\u6267\u884C\u3002`;
       return generated === void 0 ? { text: resultText, images: [] } : {
         text: [resultText, generated.text].filter(Boolean).join("\n\n"),
@@ -597,7 +627,7 @@ var ConversationManager = class {
     const current = this.ctx.agentDefaultModel.currentSelection();
     const agentOptions = { provider: current.provider, model: current.model };
     if (this.persistedIds.has(id)) {
-      const inspected = await this.ctx.sessionPersistence.inspect(sessionId);
+      const inspected = await inspectSession(this.ctx, sessionId);
       const agentPreset2 = resolveSessionPreset({
         header: inspected.meta,
         events: inspected.events
@@ -786,7 +816,8 @@ var QQHarnessBridge = class {
     this.log = ctx.logger("deepseek-harness-qqbot");
     this.approvals = new QQApprovalManager(
       config.approvalTimeoutMs,
-      (target, content, keyboard) => this.sendApproval(target, content, keyboard)
+      (target, content, keyboard) => this.sendApproval(target, content, keyboard),
+      ctx
     );
     this.conversations = new ConversationManager(
       ctx,
@@ -1105,6 +1136,7 @@ var inject = [
   "credentials",
   "llm",
   "sessionPersistence",
+  "sessionQuery",
   "systemPrompt"
 ];
 function mountBridge(ctx, bridge) {

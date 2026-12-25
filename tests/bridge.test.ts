@@ -110,11 +110,15 @@ function contextWithAgentReply(commands = {
 }): never {
   const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() }
   const events: unknown[] = []
+  const sessionQuery = { observeSession: vi.fn(async () => ({
+    header: {}, events: [...events], [Symbol.dispose]: vi.fn(),
+  })) }
   const ref = { attachmentId: 'sha256:reply', mediaType: 'image/png', bytes: 3, width: 1, height: 1 }
   const agent = {
     status: 'idle',
     options: { provider: 'deepseek', model: 'deepseek-chat' },
-    session: { events },
+    session: { events, id: 'bridge-session', get seq() { return events.length } },
+    ctx: { sessionQuery },
     inject: vi.fn(),
     followup: vi.fn(() => {
       events.push({
@@ -129,6 +133,7 @@ function contextWithAgentReply(commands = {
   return {
     logger: vi.fn(() => logger),
     credentials: { resolve: vi.fn(async () => ({ value: 'resolved-secret', source: 'test' })) },
+    sessionQuery,
     sessionPersistence: { list: vi.fn(async () => []) },
     agentDefaultModel: { currentSelection: vi.fn(() => ({ provider: 'deepseek', model: 'deepseek-chat' })) },
     agentPresets: { defaultId: 'standard', mount },
@@ -156,12 +161,16 @@ function contextWithApproval(): never {
   type ApprovalListener = (request: never, next: () => Promise<'unavailable'>) => Promise<string>
   const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() }
   const events: unknown[] = []
+  const sessionQuery = { observeSession: vi.fn(async () => ({
+    header: {}, events: [...events], [Symbol.dispose]: vi.fn(),
+  })) }
   let approvalListener: ApprovalListener | undefined
   let running: Promise<unknown> | undefined
   const agent: Record<string, unknown> = {
     status: 'idle',
     options: { provider: 'deepseek', model: 'deepseek-chat' },
-    session: { events },
+    session: { events, id: 'bridge-session', get seq() { return events.length } },
+    ctx: { sessionQuery },
     inject: vi.fn(),
     followup: vi.fn(() => {
       if (approvalListener === undefined) throw new Error('approval listener was not registered')
@@ -191,6 +200,7 @@ function contextWithApproval(): never {
   return {
     logger: vi.fn(() => logger),
     credentials: { resolve: vi.fn(async () => ({ value: 'resolved-secret', source: 'test' })) },
+    sessionQuery,
     sessionPersistence: { list: vi.fn(async () => []) },
     agentDefaultModel: { currentSelection: vi.fn(() => ({ provider: 'deepseek', model: 'deepseek-chat' })) },
     agentPresets: { defaultId: 'standard', mount: vi.fn(async () => ({ id: 'standard' })) },
@@ -296,7 +306,7 @@ describe('QQHarnessBridge', () => {
       replyTarget: { scope: 'c2c', openid: 'u1', msgId: 'command-message' },
     })
 
-    expect(commands.execute).toHaveBeenCalledWith(expect.anything(), '/goal status', expect.any(AbortSignal))
+    expect(commands.execute).toHaveBeenCalledWith(expect.anything(), '/goal status', [], expect.any(AbortSignal))
     expect(bot.sent).toEqual(['Goal status: active'])
     expect(bot.sentImages).toEqual([])
     await bridge.stop()
