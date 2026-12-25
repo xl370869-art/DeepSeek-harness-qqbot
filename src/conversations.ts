@@ -311,11 +311,15 @@ export class ConversationManager {
     }
 
     const agentPreset = this.resolveAgentPreset()
+    const meta = {
+      cwd: this.config.cwd,
+      ...(agentPreset === undefined ? {} : { agentPreset }),
+    }
     let handle: AgentHandle
     try {
       handle = await this.ctx.agents.create({
         sessionId,
-        meta: { cwd: this.config.cwd, agentPreset },
+        meta,
         agentOptions,
         setup: agentCtx => this.setupAgent(agentCtx, agentPreset, id),
       })
@@ -349,11 +353,11 @@ export class ConversationManager {
     }
   }
 
-  private resolveAgentPreset(): string {
+  private resolveAgentPreset(): string | undefined {
     return this.config.agentPreset ?? this.ctx.agentPresets.defaultId
   }
 
-  private async setupAgent(agentCtx: Context, agentPreset: string, id: string): Promise<void> {
+  private async setupAgent(agentCtx: Context, agentPreset: string | undefined, id: string): Promise<void> {
     await this.ctx.agentPresets.mount(agentCtx, agentPreset)
     this.registerQQInstructions(agentCtx, id)
     this.registerFileTool(agentCtx, id)

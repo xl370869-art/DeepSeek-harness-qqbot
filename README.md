@@ -30,7 +30,7 @@ An out-of-tree [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harnes
 
 - Node.js 22.19 or later
 - pnpm 10.33.4
-- DeepSeek Harness 0.2.2-rc.5 or later
+- DeepSeek Harness 0.3.0-rc.4 or later
 - A QQ Bot AppID and AppSecret with C2C and/or group message events enabled; Inline Keyboard permission is required for QQ approval buttons
 
 ## Install from GitHub
